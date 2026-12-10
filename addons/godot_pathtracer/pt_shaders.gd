@@ -595,10 +595,17 @@ bool opened(vec3 origin, vec3 direction) {
 		|| soft_open(look, direction) || pt_hook_open(look, origin + direction * payload.distance);
 }
 
+// Vulkan leaves undefined what a ray with an infinite or missing part does, or
+// one that ends before it begins: some cards then hang.
+bool traceable(vec3 origin, vec3 direction) {
+	return dot(direction, direction) > 0.5 && dot(origin, origin) < 1e12;   // (false for what is not a number)
+}
+
 Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint flags, bool shadow_ray) {
 	payload.shadow_ray = shadow_ray;
 	// Coverage is tested here: advance past each cut-away hit.
 	float start = 0.0;
+	if (!traceable(origin, direction)) start = max_distance;
 	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
 		traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
 		if (payload.found == 0u) return payload;
@@ -619,6 +626,7 @@ bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	uint flags = solid ? gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT : gl_RayFlagsNoneEXT;
 	payload.shadow_ray = true;
 	float start = 0.0;
+	if (!traceable(origin, direction)) return true;
 	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
 		payload.found = 1u;
 		traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
@@ -1127,7 +1135,10 @@ void main() {
 			Slot seen = slots[instance_slot(payload.instance)];
 			if ((seen.geometry.z & SLOT_ALPHA) == 0u || surface_albedo(seen, payload.uv, 0.0).a >= seen.tint.a) break;
 			window = payload.distance + 0.0001;
-			if (i == 7) payload = first;
+			if (i == 7 || window >= distance_to_eye + tolerance) {
+				payload = first;
+				break;
+			}
 		}
 		if (payload.found != 0u) break;
 		tolerance = MATCH_FAR(distance_to_eye);
