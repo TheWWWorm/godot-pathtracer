@@ -11,7 +11,7 @@ const LEVELS := {
 	"low": {"scale": 2, "samples": 1, "bounces": 1, "history": 16, "filter_passes": 3},
 	"medium": {"scale": 2, "samples": 1, "bounces": 2, "history": 24, "filter_passes": 4},
 	"high": {"scale": 1, "samples": 1, "bounces": 2, "history": 24, "filter_passes": 4},
-	"ultra": {"scale": 1, "samples": 2, "bounces": 3, "history": 32, "filter_passes": 4},
+	"ultra": {"scale": 1, "samples": 1, "bounces": 3, "history": 48, "filter_passes": 4},
 }
 
 static func values(level: String) -> Dictionary:

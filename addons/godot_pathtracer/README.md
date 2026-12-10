@@ -107,12 +107,16 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `MOVING_HISTORY` | 4.0 | Frames of light kept on something that moves |
 | `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
 | `PT_SEPARATE_SURFACES` | 0 | 1: light is never smoothed from one object to another, for flat cards that face alike |
+| `PT_ONE_SAMPLE` | 0 | 1: never more than one sample a pixel and frame. About 15% faster than merely asking for one |
+| `PT_SOLID_SHADOWS` | 0 | 1: cutouts shade like solid surfaces. Faster where there are many |
 | `PT_REQUIRE_TAG` | 0 | 1: only pixels whose shader follows the contract are traced |
 
 The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 
 ## Speed
 
+- Ask for one sample. A second can cost more than twice the first (neighbouring
+  pixels' rays fall out of step); a longer history and the smoothing do as well.
 - Objects that hold still go in `frame.groups`, described again only when
   their group's version changes.
 - Ask for `dynamic` geometry only where it will be posed or skinned: its

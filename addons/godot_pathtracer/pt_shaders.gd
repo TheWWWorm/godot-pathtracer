@@ -337,6 +337,12 @@ layout(set = 1, binding = 15, rg16f) uniform writeonly image2D moment_out;
 #ifndef PT_REQUIRE_TAG
 #define PT_REQUIRE_TAG 0   // 1: only pixels the raster contract marked are traced
 #endif
+#ifndef PT_ONE_SAMPLE
+#define PT_ONE_SAMPLE 0   // 1: never more than one sample a pixel and frame, which is about 15% faster than asking for one
+#endif
+#ifndef PT_SOLID_SHADOWS
+#define PT_SOLID_SHADOWS 0   // 1: what is cut away throws the shadow of the whole (faster where much is)
+#endif
 #ifndef LAMP_JITTER
 #define LAMP_JITTER(size) ((size) * 0.7)   // how far from a lamp's middle its shadow rays end
 #endif
@@ -601,7 +607,7 @@ Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint
 
 bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	// Where nothing in the scene is cut away, the first touch is the answer.
-	bool solid = (frame.info.w & 32u) == 0u;
+	bool solid = PT_SOLID_SHADOWS != 0 || (frame.info.w & 32u) == 0u;
 	uint flags = solid ? gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT : gl_RayFlagsNoneEXT;
 	payload.shadow_ray = true;
 	float start = 0.0;
@@ -1233,7 +1239,7 @@ void main() {
 	}
 	float sun_now = -1.0;
 	float effect_now = 0.0;
-	uint samples = max(frame.counts.z, 1u);
+	uint samples = PT_ONE_SAMPLE != 0 ? 1u : max(frame.counts.z, 1u);
 	vec3 sun = frame.sun_direction.xyz;
 	vec3 painted;
 	// Glass is black in the raster: all its light comes by its own rays.
