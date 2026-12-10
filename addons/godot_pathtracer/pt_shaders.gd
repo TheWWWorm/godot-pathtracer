@@ -1,0 +1,1088 @@
+extends RefCounted
+## GLSL of the path tracer (pt_effect.gd). Compiled at run time
+## (shader_compile_spirv_from_source): no import step, no offline toolchain.
+##
+## A hybrid tracer. The raster draws the visible surface and, under the raster
+## contract (pt_contract.gd), leaves its albedo + emission in the colour buffer.
+## Per pixel the ray program finds that surface in the traced scene, traces a
+## soft sun shadow, one light picked by its contribution, a diffuse path and, on
+## glossy surfaces, one reflection ray, and accumulates over frames. The filter
+## program smooths the result and relights the raster colour.
+##
+## A game changes the look without editing this file: "defines" overrides the
+## tuning macros, "hooks" replaces any pt_hook_* function, and frame.user[]
+## carries its own values. See README.md.
+##
+## Stock Godot 4.7 to 4.7.2 workarounds that MUST be kept when editing:
+##  1. the frame block is a storage buffer, never a uniform block;
+##  2. hit, any-hit and miss stages may read no buffer and no texture: they all
+##     read as zero there (ray-stage descriptors get the wrong stage mask; run
+##     lab/probe_hit_stage.gd to see). The closest-hit stage only reports the
+##     hit; the ray generation stage resolves it (resolve_coverage, resolve_hit)
+##     and tests cutouts itself.
+##
+## Origin: Demiurges' ELPathTraceShaders. Apache-2.0.
+
+## The frame block, shared by the ray and filter programs. FRAME_BYTES plus 16
+## a user vec4; pt_effect.gd _write_frame fills it in this order.
+const FRAME_BYTES := 384
+const FRAME := """
+// A storage buffer rather than a uniform block: see workaround 1 above.
+layout(set = 0, binding = 0, std430) readonly buffer Frame {
+	mat4 inv_projection;    // device clip (y down, reversed 0..1 depth) to view
+	mat4 camera;            // view to world
+	mat4 previous_view_projection;
+	vec4 camera_position;
+	vec4 previous_camera_position;
+	vec4 sun_direction;     // towards the sun; w = tan of the sun's angular radius
+	vec4 sun_color;         // linear colour times energy; w = 1 while the sun shines
+	vec4 ambient;           // sky radiance (the raster's flat ambient, linear); w = residual share at the last bounce
+	uvec4 info;             // frame, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug)
+	uvec4 counts;           // lights, longest history, samples per pixel, diffuse bounces
+	vec4 fog;               // linear fog colour times energy; w = density (0 = no fog)
+	vec4 tuning;            // x = sky strength, y = extra offset for fallback pixels, z = light-view gain, w = the sun's light_specular
+	vec4 sky_top;           // sky seen by reflection rays (linear): zenith rgb, w = reflection strength (0 = no reflection rays)
+	vec4 sky_horizon;       // horizon rgb, w = light-sphere radius scale in mirrors
+	vec4 limits;            // x = history cap of pixels lit from the raster's normal (skinned, moving; 0 = none), yzw reserved
+	vec4 user[PT_USER_VEC4]; // the game's own values, read by its hooks
+} frame;
+"""
+
+## The traced scene snapshot, read by the ray stages.
+const SCENE := """
+layout(set = 0, binding = 1) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 2, std430) readonly buffer Corners { float corners[]; };
+layout(set = 0, binding = 3, std430) readonly buffer CornerUVs { vec2 corner_uvs[]; };
+struct Slot {
+	uvec4 geometry;   // first corner, albedo layer, flags (bits 24-31: roughness * 255), emission layer
+	vec4 tint;        // linear RGB, alpha cutoff
+	vec4 emission;    // linear RGB, energy
+	vec4 uv;          // UV scale XY and offset ZW; world-UV slots: scale XY, metres per repeat Z
+};
+layout(set = 0, binding = 4, std430) readonly buffer Slots { Slot slots[]; };
+layout(set = 0, binding = 5) uniform sampler2DArray albedo;
+// Lights, four vec4 each: place and soft radius; linear RGB and reach;
+// spot direction (light to scene) and cos(cone) (-2 for omni lights);
+// cone exponent, distance decay, shadow clearance (negative for the viewer's
+// own lights), light_specular.
+layout(set = 0, binding = 6, std430) readonly buffer Lights { vec4 lights[]; };
+
+const uint SLOT_ALPHA = 1u;
+const uint SLOT_EMISSION = 8u;
+const uint SLOT_CLAMP_UV = 32u;
+const uint SLOT_WORLD_UV = 64u;
+const uint SLOT_PROXY = 128u;
+// Emission sampled through area lights: diffuse bounces skip it.
+const uint SLOT_LIGHT_EMITTER = 1024u;
+// The game's own flags, for its hooks.
+const uint SLOT_USER_A = 256u;
+const uint SLOT_USER_B = 512u;
+const uint SLOT_USER_C = 2048u;
+// Bits 12-19: specular reflectance F0 (0..1); bits 21-23: metallic; bits 24-31: roughness.
+
+// Instance masks: geometry the raster also draws, stand-in shapes (proxies), then the viewer's own
+// proxies and geometry, which the viewer's own lights (a flashlight held inside the body) ignore.
+const uint RAY_GEOMETRY = 1u;
+const uint RAY_PROXY = 2u;
+const uint RAY_OWN_PROXY = 4u;
+const uint RAY_OWN_GEOMETRY = 8u;
+const uint RAY_MATCH = 9u;
+const uint RAY_ALL = 15u;
+const uint NO_TEXTURE = 0xffffffffu;
+
+struct Payload {
+	vec3 normal;     // world space, facing the ray's origin
+	float distance;
+	vec2 uv;
+	uint instance;
+	uint found;
+	bool shadow_ray;
+	vec2 bary;       // the hit stage's report, resolved by resolve_hit
+	uint primitive;
+	uint instance_id;
+	mat4x3 to_world;
+};
+
+uint hash(uint x) {
+	x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+	return x;
+}
+
+uint instance_slot(uint index) { return index & 0xffffu; }
+
+vec3 corner(uint index) {
+	return vec3(corners[index * 3u], corners[index * 3u + 1u], corners[index * 3u + 2u]);
+}
+
+vec2 surface_uv(uint slot, uint primitive, vec2 bary) {
+	uint first = slots[slot].geometry.x + primitive * 3u;
+	vec2 uv = corner_uvs[first] * (1.0 - bary.x - bary.y) + corner_uvs[first + 1u] * bary.x + corner_uvs[first + 2u] * bary.y;
+	return uv * slots[slot].uv.xy + slots[slot].uv.zw;
+}
+
+// World-space UVs: triplanar by the dominant normal axis.
+vec2 world_uv(Slot look, vec3 p, vec3 n) {
+	vec3 a = abs(n);
+	vec2 uv;
+	if (a.y > 0.6) uv = p.xz;
+	else if (a.x > a.z) uv = vec2(p.z, -p.y);
+	else uv = vec2(p.x, -p.y);
+	return uv / max(look.uv.z, 1e-4) * look.uv.xy;
+}
+
+vec4 sample_layer(uint layer, vec2 uv, float lod, uint flags) {
+	if ((flags & SLOT_CLAMP_UV) != 0u) {
+		vec2 edge = 0.5 / vec2(textureSize(albedo, int(lod)).xy);
+		uv = clamp(uv, edge, 1.0 - edge);
+	}
+	return textureLod(albedo, vec3(uv, float(layer)), lod);
+}
+
+vec4 surface_albedo(Slot look, vec2 uv, float lod) {
+	return look.geometry.y == NO_TEXTURE ? vec4(1.0) : sample_layer(look.geometry.y, uv, lod, look.geometry.z);
+}
+
+// (emission texture + emission colour) * energy.
+vec3 surface_emission(Slot look, vec2 uv, float lod) {
+	if ((look.geometry.z & SLOT_EMISSION) == 0u) return vec3(0.0);
+	vec3 tex = look.geometry.w == NO_TEXTURE ? vec3(0.0) : sample_layer(look.geometry.w, uv, lod, look.geometry.z).rgb;
+	return (look.emission.rgb + tex) * look.emission.w;
+}
+"""
+
+## Reports which triangle was hit and where (workaround 2).
+const CLOSEST_HIT := """
+layout(location = 0) rayPayloadInEXT Payload payload;
+hitAttributeEXT vec2 bary;
+
+void main() {
+	payload.distance = gl_HitTEXT;
+	payload.instance = uint(gl_InstanceCustomIndexEXT);
+	payload.found = 1u;
+	payload.bary = bary;
+	payload.primitive = uint(gl_PrimitiveID);
+	payload.instance_id = uint(gl_InstanceID);
+	payload.to_world = gl_ObjectToWorldEXT;
+}
+"""
+
+const MISS := """
+layout(location = 0) rayPayloadInEXT Payload payload;
+void main() {
+	payload.found = 0u;
+}
+"""
+
+## Expands a slot's indexed vertices and UVs into the unindexed triangle
+## corners the acceleration structures read. One workgroup per job of up to
+## 64 corners; a job is four words: first source vertex, first index, first
+## corner, corner count.
+const EXPAND := """
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { float source[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Indices { uint indices[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Corners { float corners[]; };
+layout(set = 0, binding = 3, std430) readonly buffer SourceUVs { vec2 source_uvs[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer CornerUVs { vec2 corner_uvs[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Jobs { uvec4 jobs[]; };
+layout(push_constant, std430) uniform Push {
+	uint base;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+} push;
+
+void main() {
+	uvec4 job = jobs[push.base + gl_WorkGroupID.x];
+	uint k = gl_LocalInvocationID.x;
+	if (k >= job.w) return;
+	uint v = job.x + indices[job.y + k];
+	uint o = job.z + k;
+	corners[o * 3u] = source[v * 3u];
+	corners[o * 3u + 1u] = source[v * 3u + 1u];
+	corners[o * 3u + 2u] = source[v * 3u + 2u];
+	corner_uvs[o] = source_uvs[v];
+}
+"""
+
+## Skins a slot's rest pose into its source vertices, four weights a vertex.
+## Matrices are three rows a bind, mesh space.
+const SKIN := """
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Rest { float rest[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Bones { uint bones[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Weights { float weights[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Matrices { vec4 matrices[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer Source { float source[]; };
+layout(push_constant, std430) uniform Push {
+	uint first;
+	uint count;
+	uint binds;
+	uint pad0;
+} push;
+
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= push.count) return;
+	vec4 p = vec4(rest[i * 3u], rest[i * 3u + 1u], rest[i * 3u + 2u], 1.0);
+	vec3 skinned = vec3(0.0);
+	float total = 0.0;
+	for (uint k = 0u; k < 4u; k++) {
+		float w = weights[i * 4u + k];
+		uint b = bones[i * 4u + k];
+		if (w <= 0.0 || b >= push.binds) continue;
+		skinned += w * vec3(dot(matrices[b * 3u], p), dot(matrices[b * 3u + 1u], p), dot(matrices[b * 3u + 2u], p));
+		total += w;
+	}
+	skinned = total > 0.0 ? skinned / total : p.xyz;
+	uint o = (push.first + i) * 3u;
+	source[o] = skinned.x;
+	source[o + 1u] = skinned.y;
+	source[o + 2u] = skinned.z;
+}
+"""
+
+## The ray generation stage's functions: sampling, materials, lights, hits.
+const LIBRARY := """
+layout(location = 0) rayPayloadEXT Payload payload;
+layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
+layout(set = 1, binding = 1) uniform sampler2D normal_roughness;
+layout(set = 1, binding = 2, rgba16f) uniform readonly image2D previous_light;
+layout(set = 1, binding = 3, rgba16f) uniform readonly image2D previous_guide;
+layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D light_out;   // rgb lighting, a history length
+layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D guide_out;   // world normal, distance (w 0 = not traced, then x = distance)
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D primary_out; // traced emission of the surface
+// The sun's visibility over recent frames (r), how many (g), the lights'
+// unshadowed level (b). Where it changes, the lighting history is cut short.
+layout(set = 1, binding = 7, rgba16f) uniform readonly image2D previous_sun;
+layout(set = 1, binding = 8, rgba16f) uniform writeonly image2D sun_out;
+// The raster colour: albedo + emission while tracing (the specular share below).
+layout(set = 1, binding = 9, rgba16f) uniform readonly image2D raster_color;
+// Specular (reflections and highlights), kept apart from the diffuse light: short history, no a-trous,
+// added on top of the relit colour by the composite. rgb, a = history length.
+layout(set = 1, binding = 10, rgba16f) uniform readonly image2D previous_spec;
+layout(set = 1, binding = 11, rgba16f) uniform writeonly image2D spec_out;
+
+#define BOUNCES int(frame.counts.w)
+// Tuning: a game overrides any of these in its "defines".
+#ifndef SUN_HISTORY
+#define SUN_HISTORY 8.0
+#endif
+#ifndef SUN_CHANGE
+#define SUN_CHANGE 0.7   // a change of the sun's visibility that cuts the lighting history
+#endif
+#ifndef SUN_CHANGE_HISTORY
+#define SUN_CHANGE_HISTORY 1.0
+#endif
+#ifndef EFFECT_CHANGE
+#define EFFECT_CHANGE 0.15   // a relative change of the lights' level that cuts it
+#endif
+#ifndef EFFECT_CHANGE_HISTORY
+#define EFFECT_CHANGE_HISTORY 3.0
+#endif
+#ifndef EFFECT_FLOOR
+#define EFFECT_FLOOR 0.05
+#endif
+#ifndef SPHERE_ROUGHNESS
+#define SPHERE_ROUGHNESS 0.2   // below this a reflection ray sees lamps as glowing spheres; above it they come from light samples
+#endif
+#ifndef REFLECT_ROUGHNESS
+#define REFLECT_ROUGHNESS 0.42   // above this no reflection ray is traced (light highlights only)
+#endif
+#ifndef SPEC_HISTORY
+#define SPEC_HISTORY 12.0   // longest history of glossy reflections
+#endif
+#ifndef INDIRECT_CLAMP
+#define INDIRECT_CLAMP 1.5   // firefly clamp of one bounce path
+#endif
+#ifndef MIRROR_HISTORY
+#define MIRROR_HISTORY 4.0
+#endif
+#ifndef STREAK_HISTORY
+#define STREAK_HISTORY 24.0
+#endif
+// What the camera sees at this pixel, as the hooks get it.
+struct PtSurface {
+	vec3 eye;
+	vec3 view;              // towards the camera
+	vec3 position;
+	vec3 normal;            // the raster's (smoothed, normal mapped)
+	vec3 geometric_normal;
+	float distance;         // from the camera
+	uint slot;              // its record in slots[] (not valid when fallback)
+	bool fallback;          // not in the traced scene: lit from the raster's position and normal
+	float roughness;        // of its reflections
+	float f0;
+	float metal;
+	float sheen_roughness;  // of its light highlights
+	float sheen_f0;
+	float streak;           // 0 round reflections .. 1 stretched along streak_axis (unit, in the surface)
+	vec3 streak_axis;
+	vec4 user;              // the game's, from pt_hook_surface to pt_hook_lighting
+};
+
+// Hooks: a game replaces one by defining its macro and the function in its
+// "hooks" source (see DEFAULT_HOOKS for what each does when it does not).
+bool pt_hook_open(Slot look, vec3 p);
+void pt_hook_surface(inout PtSurface s);
+vec3 pt_hook_indirect(vec3 light);
+vec3 pt_hook_lighting(PtSurface s, vec3 light);
+vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state);
+
+// The raster's flat ambient as a sky: what an open, level floor receives from
+// the whole hemisphere equals the raster ambient (Lambert over a constant sky).
+vec3 sky(vec3 direction) {
+	return frame.ambient.rgb * frame.tuning.x * (direction.y > 0.0 ? 1.0 : 0.1);
+}
+
+// Godot's Schlick-GGX specular (specular_schlick_ggx, SPECULAR 0.5: f0 0.04,
+// f90 1) for one light direction, times NdotL and the pi Godot folds into
+// light energy, for the direct sun and light samples.
+float specular_ggx(vec3 n, vec3 v, vec3 l, float roughness, float f0) {
+	float nl = dot(n, l);
+	if (nl <= 0.0) return 0.0;
+	vec3 h = normalize(v + l);
+	float nv = max(dot(n, v), 1e-4);
+	float nh = max(dot(n, h), 0.0);
+	float lh = max(dot(l, h), 0.0);
+	float alpha = max(roughness * roughness, 0.002);
+	float a = nh * alpha;
+	float k = alpha / (1.0 - nh * nh + a * a);
+	float d = k * k / 3.14159265;
+	float g = 0.5 / mix(2.0 * nl * nv, nl + nv, alpha);
+	float f = f0 + (1.0 - f0) * pow(1.0 - lh, 5.0);
+	return 3.14159265 * nl * d * g * f;
+}
+
+vec3 fresnel(vec3 f0, float vh) {
+	return f0 + (1.0 - f0) * pow(1.0 - clamp(vh, 0.0, 1.0), 5.0);
+}
+
+// Smith G1 for GGX (the masking of one direction).
+float smith_g1(float nx, float alpha) {
+	float a2 = alpha * alpha;
+	return 2.0 * nx / (nx + sqrt(a2 + (1.0 - a2) * nx * nx));
+}
+
+// GGX visible-normal sampling (Heitz 2018), tangent space (z = normal).
+vec3 ggx_vndf(vec3 v, float alpha, float u1, float u2) {
+	vec3 vh = normalize(vec3(alpha * v.x, alpha * v.y, v.z));
+	float lensq = vh.x * vh.x + vh.y * vh.y;
+	vec3 t1 = lensq > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+	vec3 t2 = cross(vh, t1);
+	float r = sqrt(u1), phi = 6.2831853 * u2;
+	float a = r * cos(phi), b = r * sin(phi);
+	float s = 0.5 * (1.0 + vh.z);
+	b = (1.0 - s) * sqrt(max(0.0, 1.0 - a * a)) + s * b;
+	vec3 nh = a * t1 + b * t2 + sqrt(max(0.0, 1.0 - a * a - b * b)) * vh;
+	return normalize(vec3(alpha * nh.x, alpha * nh.y, max(nh.z, 1e-5)));
+}
+
+// Anisotropic GGX visible normals (tangent space, z = normal): ax along x, ay along y.
+vec3 ggx_vndf_aniso(vec3 v, float ax, float ay, float u1, float u2) {
+	vec3 vh = normalize(vec3(ax * v.x, ay * v.y, v.z));
+	float lensq = vh.x * vh.x + vh.y * vh.y;
+	vec3 t1 = lensq > 0.0 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+	vec3 t2 = cross(vh, t1);
+	float r = sqrt(u1), phi = 6.2831853 * u2;
+	float a = r * cos(phi), b = r * sin(phi);
+	float s = 0.5 * (1.0 + vh.z);
+	b = (1.0 - s) * sqrt(max(0.0, 1.0 - a * a)) + s * b;
+	vec3 nh = a * t1 + b * t2 + sqrt(max(0.0, 1.0 - a * a - b * b)) * vh;
+	return normalize(vec3(ax * nh.x, ay * nh.y, max(nh.z, 1e-5)));
+}
+
+// The sky as reflections see it (linear): horizon to zenith.
+vec3 sky_radiance(vec3 d) {
+	if (d.y <= 0.0) return frame.sky_horizon.rgb * 0.3;
+	return mix(frame.sky_horizon.rgb, frame.sky_top.rgb, sqrt(d.y));
+}
+
+// Godot's directional light: Lambert, its 1/pi already folded into the energy.
+vec3 sunlight(float n_dot_l) {
+	if (frame.sun_color.w < 0.5) return vec3(0.0);
+	return frame.sun_color.rgb * max(n_dot_l, 0.0);
+}
+
+void triangle(inout Payload hit, out vec3 a, out vec3 b, out vec3 c) {
+	uint first = slots[instance_slot(hit.instance)].geometry.x + hit.primitive * 3u;
+	a = corner(first); b = corner(first + 1u); c = corner(first + 2u);
+}
+
+vec3 world_normal(inout Payload hit, vec3 direction) {
+	vec3 a, b, c;
+	triangle(hit, a, b, c);
+	mat3 linear = mat3(hit.to_world);
+	vec3 n = cross(linear * (b - a), linear * (c - a));
+	return length(n) > 0.0 ? normalize(n) : -direction;
+}
+
+// Texture coordinates, needed for every candidate (cutouts the ray passes
+// through too). World-UV slots need the hit point and the triangle's normal.
+void resolve_coverage(inout Payload hit, vec3 origin, vec3 direction) {
+	uint slot = instance_slot(hit.instance);
+	uint flags = slots[slot].geometry.z;
+	if (hit.shadow_ray && (flags & SLOT_ALPHA) == 0u) return;
+	if ((flags & SLOT_WORLD_UV) != 0u)
+		hit.uv = world_uv(slots[slot], origin + direction * hit.distance, world_normal(hit, direction));
+	else
+		hit.uv = surface_uv(slot, hit.primitive, hit.bary);
+}
+
+// Completes the accepted hit: its normal facing the ray.
+void resolve_hit(inout Payload hit, vec3 direction) {
+	if (hit.shadow_ray) return;
+	vec3 n = world_normal(hit, direction);
+	hit.normal = dot(n, direction) > 0.0 ? -n : n;
+}
+
+Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint flags, bool shadow_ray) {
+	payload.shadow_ray = shadow_ray;
+	// Coverage is tested here: advance past each cut-away hit.
+	float start = 0.0;
+	for (int i = 0; i < 16 && start < max_distance; i++) {
+		traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
+		if (payload.found == 0u) return payload;
+		resolve_coverage(payload, origin, direction);
+		Slot look = slots[instance_slot(payload.instance)];
+		if (((look.geometry.z & SLOT_ALPHA) != 0u && surface_albedo(look, payload.uv, 0.0).a < look.tint.a)
+				|| pt_hook_open(look, origin + direction * payload.distance)) {
+			start = payload.distance + 0.0001;
+			continue;
+		}
+		resolve_hit(payload, direction);
+		return payload;
+	}
+	payload.found = 0u;
+	return payload;
+}
+
+bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
+	return closest(origin, direction, max_distance, mask, gl_RayFlagsNoneEXT, true).found != 0u;
+}
+
+float random(inout uint state) {
+	state = hash(state);
+	return float(state >> 8) / 16777216.0;
+}
+
+void basis(vec3 n, out vec3 t, out vec3 b) {
+	float s = n.z >= 0.0 ? 1.0 : -1.0;
+	float a = -1.0 / (s + n.z);
+	float c = n.x * n.y * a;
+	t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+	b = vec3(c, s + n.y * n.y * a, -n.y);
+}
+
+// Godot's omni/spot attenuation (get_omni_attenuation): a smooth window to the
+// reach over distance^decay; closer than the light's own size it gives no more.
+float light_falloff(float d, float reach, float decay, float radius) {
+	float x = d / max(reach, 1e-4);
+	x *= x;
+	x = clamp(1.0 - x * x, 0.0, 1.0);
+	return x * x * pow(max(d, max(radius, 0.05)), -decay);
+}
+
+// Godot's spot cone: 1 - rim^angle_attenuation past cos(angle). `away` is the
+// direction from the light to the lit point.
+float spot_cone(vec4 spot, vec4 extra, vec3 away) {
+	if (spot.w < -1.5) return 1.0;
+	float scos = max(dot(away, spot.xyz), spot.w);
+	float rim = max(0.0001, (1.0 - scos) / max(1.0 - spot.w, 1e-4));
+	return max(1.0 - pow(rim, extra.x), 0.0);
+}
+
+// Rect lights (spot.w -3, from glowing facade cells): one-sided quads of radiance colour.rgb around
+// place.xyz, half-axes spot.xyz and extra.xyz, facing cross(spot.xyz, extra.xyz).
+bool is_rect(vec4 spot) { return spot.w < -2.5; }
+
+float reach_window(float d, float reach) {
+	float x = d / max(reach, 1e-4);
+	x *= x;
+	x = clamp(1.0 - x * x, 0.0, 1.0);
+	return x * x;
+}
+
+// Light from the lamps, muzzle flashes, torches and glowing signs at a point: one light chosen
+// in proportion to what it would give here, a shadow ray to a random point of
+// it, weighted back to the whole sum. `level` is what they give unshadowed.
+// The viewer's own lights (a flashlight held inside the body) ignore the
+// viewer's own proxies and geometry. `roughness` 0 skips the highlight; highlights below SPHERE_ROUGHNESS come
+// from reflection rays instead, and rect lights are seen by reflection rays as the surface they are.
+vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level, vec3 v, float roughness, float f0, inout vec3 specular) {
+	level = 0.0;
+	specular = vec3(0.0);
+	uint count = frame.counts.x;
+	if (count == 0u) return vec3(0.0);
+	float total = 0.0, chosen_weight = 0.0;
+	uint chosen = 0u;
+	for (uint i = 0u; i < count; i++) {
+		vec4 place = lights[i * 4u], colour = lights[i * 4u + 1u];
+		vec3 to = place.xyz - p;
+		float d = length(to);
+		if (d >= colour.w) continue;
+		vec4 spot = lights[i * 4u + 2u], extra = lights[i * 4u + 3u];
+		vec3 l = to / max(d, 1e-4);
+		float facing = dot(n, l);
+		float bright;
+		if (is_rect(spot)) {
+			vec3 qn = normalize(cross(spot.xyz, extra.xyz));
+			float area = 4.0 * length(spot.xyz) * length(extra.xyz);
+			float out_facing = dot(qn, -l) + place.w / max(d, place.w);
+			bright = dot(colour.rgb, vec3(0.3, 0.6, 0.1)) * area * max(out_facing, 0.0) * reach_window(d, colour.w)
+				/ (3.14159265 * max(d * d, place.w * place.w * 0.25 + 0.04));
+		} else {
+			bright = dot(colour.rgb, vec3(0.3, 0.6, 0.1)) * light_falloff(d, colour.w, extra.y, place.w) * spot_cone(spot, extra, -l);
+		}
+		float w = bright * max(facing + place.w / max(d, place.w), 0.0);
+		if (w <= 0.0) continue;
+		level += bright * max(facing, 0.0);
+		total += w;
+		if (random(state) * total < w) { chosen = i; chosen_weight = w; }
+	}
+	if (total <= 0.0 || chosen_weight <= 0.0) return vec3(0.0);
+	vec4 place = lights[chosen * 4u], colour = lights[chosen * 4u + 1u];
+	vec4 spot = lights[chosen * 4u + 2u], extra = lights[chosen * 4u + 3u];
+	if (is_rect(spot)) {
+		vec3 target = place.xyz + spot.xyz * (random(state) * 2.0 - 1.0) + extra.xyz * (random(state) * 2.0 - 1.0);
+		vec3 to = target - p;
+		float d = length(to);
+		vec3 direction = to / max(d, 1e-4);
+		float n_dot_l = dot(n, direction);
+		vec3 qn = normalize(cross(spot.xyz, extra.xyz));
+		float out_cos = dot(qn, -direction);
+		if (n_dot_l <= 0.0 || out_cos <= 0.0) return vec3(0.0);
+		if (occluded(p, direction, max(d - 0.08, 0.01), mask)) return vec3(0.0);
+		float area = 4.0 * length(spot.xyz) * length(extra.xyz);
+		vec3 received = colour.rgb * area * out_cos * reach_window(d, colour.w) / (3.14159265 * max(d * d, 0.04)) * total / chosen_weight;
+		return received * n_dot_l;
+	}
+	vec3 jitter = vec3(random(state), random(state), random(state)) * 2.0 - 1.0;
+	vec3 target = place.xyz + jitter * place.w * 0.7;
+	vec3 to = target - p;
+	float d = length(to);
+	vec3 direction = to / max(d, 1e-4);
+	float n_dot_l = dot(n, direction);
+	if (n_dot_l <= 0.0) return vec3(0.0);
+	// Shadow rays stop short of the light by its clearance: a glow light
+	// placed in or just above its own object (a pickup, a terminal, a lamp
+	// head) is not shadowed by that object.
+	uint shadow_mask = extra.z < 0.0 ? (mask & ~(RAY_OWN_PROXY | RAY_OWN_GEOMETRY)) : mask;
+	if (occluded(p, direction, max(d - max(place.w, abs(extra.z)), 0.01), shadow_mask)) return vec3(0.0);
+	vec3 received = colour.rgb * light_falloff(d, colour.w, extra.y, place.w) * spot_cone(spot, extra, -direction) * total / chosen_weight;
+	// The viewer's own omni lights light the hero but draw no highlight.
+	bool own_fill = extra.z < 0.0 && spot.w < -1.5;
+	// Mirrors (below SPHERE_ROUGHNESS) show the light's sphere through reflection rays and keep a softer
+	// highlight here, so a mirror and the rough surface around it agree.
+	if (roughness > 0.0 && !own_fill) specular = received * specular_ggx(n, v, direction, max(roughness, SPHERE_ROUGHNESS), f0) * max(extra.w, 0.0);
+	return received * n_dot_l;
+}
+
+// Omni lights crossed by a reflection ray before t_max, as soft glowing spheres (their raster halo
+// in the mirror). Radiance keeps the light's power: about intensity / r^2, peaked at the centre.
+vec3 light_spheres(vec3 o, vec3 d, float t_max) {
+	vec3 sum = vec3(0.0);
+	uint count = frame.counts.x;
+	for (uint i = 0u; i < count; i++) {
+		vec4 spot = lights[i * 4u + 2u], extra = lights[i * 4u + 3u];
+		// spot lights face the ground; negative light_specular marks lights whose fixture is geometry
+		if (spot.w > -1.5 || spot.w < -2.5 || extra.w < 0.0 || extra.z < 0.0) continue;
+		vec4 place = lights[i * 4u], colour = lights[i * 4u + 1u];
+		float r = clamp(place.w * 0.5, 0.05, 0.16) * frame.sky_horizon.w;
+		vec3 oc = place.xyz - o;
+		float tc = dot(oc, d);
+		if (tc <= 0.0 || tc > t_max) continue;
+		float d2 = dot(oc, oc) - tc * tc;
+		if (d2 >= r * r) continue;
+		float edge = 1.0 - d2 / (r * r);
+		sum += colour.rgb * (3.0 * edge * edge / (r * r));
+	}
+	return sum;
+}
+
+// What a reflection ray brings back: lamps it passes, then the surface it hits lit by its emission,
+// the sun, one light sample and the sky's flat light; the night sky if it escapes. Characters
+// (proxies) are left out: ellipsoids would read as blobs in a mirror.
+vec3 reflection(vec3 o, vec3 d, inout uint state, bool spheres) {
+	Payload hit = closest(o, d, 60.0, RAY_MATCH, gl_RayFlagsNoneEXT, false);
+	vec3 sum = spheres ? light_spheres(o, d, hit.found != 0u ? hit.distance : 60.0) : vec3(0.0);
+	if (hit.found == 0u) return sum + sky_radiance(d);
+	Slot look = slots[instance_slot(hit.instance)];
+	vec3 albedo_hit = look.tint.rgb * surface_albedo(look, hit.uv, 1.0).rgb;
+	sum += surface_emission(look, hit.uv, 1.0);
+	vec3 q = o + d * hit.distance + hit.normal * 0.03;
+	vec3 incoming = frame.ambient.rgb * frame.tuning.x * 0.6;
+	float nl = dot(hit.normal, frame.sun_direction.xyz);
+	if (nl > 0.0 && frame.sun_color.w > 0.5 && !occluded(q, frame.sun_direction.xyz, 200.0, RAY_ALL)) incoming += sunlight(nl);
+	float level;
+	vec3 unused_specular;
+	incoming += point_light(q, hit.normal, RAY_ALL, state, level, -d, 0.0, 0.04, unused_specular);
+	return sum + albedo_hit * incoming;
+}
+
+vec3 decode_normal(vec4 encoded) {
+	return normalize(encoded.xyz * 2.0 - 1.0);
+}
+
+void untraced(ivec2 pixel, float distance_to_eye) {
+	imageStore(spec_out, pixel, vec4(0.0));
+	imageStore(light_out, pixel, vec4(0.0));
+	imageStore(guide_out, pixel, vec4(distance_to_eye, 0.0, 0.0, 0.0));
+	imageStore(primary_out, pixel, vec4(0.0));
+	imageStore(sun_out, pixel, vec4(0.0));
+}
+
+"""
+
+const DEFAULT_HOOKS := """
+// Whether a ray passes through this hit, whatever its coverage (a wall the
+// raster cuts open, say).
+#ifndef PT_HOOK_OPEN
+bool pt_hook_open(Slot look, vec3 p) { return false; }
+#endif
+// Changes the visible surface before it is lit (wet ground, snow). Traced
+// surfaces only.
+#ifndef PT_HOOK_SURFACE
+void pt_hook_surface(inout PtSurface s) {}
+#endif
+// Grades the light of one bounce path.
+#ifndef PT_HOOK_INDIRECT
+vec3 pt_hook_indirect(vec3 light) { return light; }
+#endif
+// The diffuse light the surface receives, before the history.
+#ifndef PT_HOOK_LIGHTING
+vec3 pt_hook_lighting(PtSurface s, vec3 light) { return light; }
+#endif
+// Light scattered towards the camera on the way to the surface.
+#ifndef PT_HOOK_HAZE
+vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state) { return vec3(0.0); }
+#endif
+"""
+
+## Per pixel: matches the raster surface to the traced scene (or, for pixels
+## the scene does not hold, uses the raster's own position and normal), lights
+## it and accumulates the result over frames.
+const RAYGEN := """
+void main() {
+	ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
+	ivec2 size = ivec2(frame.info.yz);
+	vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+	float depth = texelFetch(depth_buffer, pixel, 0).r;
+	if (depth <= 0.0) {
+		untraced(pixel, 0.0);
+		return;
+	}
+	vec4 view = frame.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+	view.xyz /= view.w;
+	vec3 world = (frame.camera * vec4(view.xyz, 1.0)).xyz;
+	vec4 raster_normal = texelFetch(normal_roughness, pixel, 0);
+	vec3 normal = normalize(mat3(frame.camera) * decode_normal(raster_normal));
+	// Materials under the raster contract write roughness 0: stored as 0 (static)
+	// or 1 (dynamic). Those pixels' raster colour is their albedo and emission.
+	bool tagged = min(raster_normal.a, 1.0 - raster_normal.a) < 0.06;
+	vec3 eye = frame.camera_position.xyz;
+	float distance_to_eye = length(world - eye);
+	vec3 view_direction = (world - eye) / max(distance_to_eye, 1e-4);
+	// Rasterization chose the visible surface. Find it in the traced scene
+	// around that depth (a wider second look catches small mismatches).
+	uint primary_mask = (frame.info.w & 8u) != 0u ? RAY_ALL : RAY_MATCH;
+	float tolerance = max(0.005, 0.0008 * distance_to_eye);
+	Payload first;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		float window = max(distance_to_eye - tolerance, 0.0);
+		first.found = 0u;
+		for (int i = 0; i < 8; i++) {
+			payload.shadow_ray = false;
+			traceRayEXT(scene, gl_RayFlagsCullBackFacingTrianglesEXT, primary_mask, 0, 0, 0,
+				eye, window, view_direction, distance_to_eye + tolerance, 0);
+			if (payload.found == 0u) {
+				// All cut away at this texel's detail: the raster's filtered
+				// coverage kept it, so the first candidate stands.
+				payload = first;
+				break;
+			}
+			resolve_coverage(payload, eye, view_direction);
+			if (first.found == 0u) first = payload;
+			Slot seen = slots[instance_slot(payload.instance)];
+			if ((seen.geometry.z & SLOT_ALPHA) == 0u || surface_albedo(seen, payload.uv, 0.0).a >= seen.tint.a) break;
+			window = payload.distance + 0.0001;
+			if (i == 7) payload = first;
+		}
+		if (payload.found != 0u) break;
+		tolerance = max(0.12, 0.004 * distance_to_eye);
+	}
+	if (payload.found != 0u) resolve_hit(payload, view_direction);
+	Payload primary = payload;
+	bool fallback = primary.found == 0u;
+	if ((frame.info.w & 4u) != 0u) {
+		// Match debug: green traced match, orange raster-normal fallback, red untraced.
+		vec3 code = !fallback ? vec3(0.1, 0.9, 0.2) : (tagged ? vec3(1.0, 0.55, 0.05) : vec3(0.9, 0.05, 0.05));
+		if (!fallback && (slots[instance_slot(primary.instance)].geometry.z & SLOT_PROXY) != 0u) code = vec3(0.2, 0.4, 1.0);
+		imageStore(light_out, pixel, vec4(code, 1.0));
+		imageStore(guide_out, pixel, vec4(normal, distance_to_eye));
+		imageStore(primary_out, pixel, vec4(0.0));
+		imageStore(sun_out, pixel, vec4(0.0));
+		imageStore(spec_out, pixel, vec4(0.0));
+		return;
+	}
+	if (fallback && !tagged) {
+		untraced(pixel, distance_to_eye);
+		return;
+	}
+	uint state = hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + frame.info.x * 26699u);
+	PtSurface surface;
+	surface.fallback = fallback;
+	surface.eye = eye;
+	surface.view = -view_direction;
+	surface.slot = 0u;
+	surface.roughness = 0.85;
+	surface.f0 = 0.04;
+	surface.metal = 0.0;
+	surface.sheen_roughness = 0.85;
+	surface.sheen_f0 = 0.04;
+	surface.streak = 0.0;
+	surface.streak_axis = vec3(0.0);
+	surface.user = vec4(0.0);
+	vec3 origin;
+	uint mask;
+	vec3 primary_emission = vec3(0.0);
+	if (fallback) {
+		// A surface the traced scene does not hold (a skinned character, drawn
+		// with its proxies hidden from it): lit from the raster's own position
+		// and normal, its rays ignoring every proxy so it does not shadow itself.
+		if (dot(normal, view_direction) > 0.0) normal = -normal;
+		surface.geometric_normal = normal;
+		surface.normal = normal;
+		surface.position = world;
+		surface.distance = distance_to_eye;
+		origin = world + normal * (0.02 + distance_to_eye * 0.001 + frame.tuning.y);
+		mask = RAY_MATCH;
+		imageStore(primary_out, pixel, vec4(0.0));
+	} else {
+		surface.slot = instance_slot(primary.instance);
+		Slot look = slots[surface.slot];
+		primary_emission = surface_emission(look, primary.uv, 0.0);
+		surface.roughness = float(look.geometry.z >> 24u) / 255.0;
+		surface.f0 = float((look.geometry.z >> 12u) & 255u) / 255.0;
+		surface.metal = float((look.geometry.z >> 21u) & 7u) / 7.0;
+		surface.sheen_roughness = surface.roughness;
+		surface.sheen_f0 = surface.f0;
+		imageStore(primary_out, pixel, vec4(primary_emission, 1.0));
+		// A smoothed vertex normal can face away from the camera near a
+		// silhouette: mirror it to the side the surface faces.
+		surface.geometric_normal = primary.normal;
+		float facing = dot(normal, primary.normal);
+		if (facing < 0.0) normal = normalize(normal - 2.0 * facing * primary.normal);
+		surface.normal = normal;
+		surface.distance = primary.distance;
+		surface.position = eye + view_direction * primary.distance;
+		origin = eye + view_direction * primary.distance + primary.normal * (0.02 + distance_to_eye * 0.001);
+		mask = RAY_ALL;
+		pt_hook_surface(surface);
+	}
+	float roughness = surface.roughness;
+	float f0 = surface.f0;
+	float metal = surface.metal;
+	float sheen_roughness = surface.sheen_roughness;
+	float sheen_f0 = surface.sheen_f0;
+
+	vec3 lighting = vec3(0.0);
+	vec3 specular = vec3(0.0);
+	vec3 reflected = vec3(0.0);
+	vec3 v = -view_direction;
+	// The raster colour is albedo (+ emission): metals tint their reflections with it.
+	vec3 albedo_seen = max(imageLoad(raster_color, pixel).rgb - primary_emission, vec3(0.0));
+	bool reflects = !fallback && roughness < REFLECT_ROUGHNESS && frame.sky_top.w > 0.0;
+	vec3 tf, bf;
+	basis(normal, tf, bf);
+	vec3 v_tangent = vec3(dot(v, tf), dot(v, bf), max(dot(v, normal), 1e-4));
+	// Streaked reflections: an anisotropic lobe, long along streak_axis and thin across it.
+	float streak = reflects ? surface.streak : 0.0;
+	if (reflects && dot(surface.streak_axis, surface.streak_axis) > 0.5) {
+		tf = surface.streak_axis;
+		bf = cross(normal, tf);
+		v_tangent = vec3(dot(v, tf), dot(v, bf), max(dot(v, normal), 1e-4));
+	}
+	float sun_now = -1.0;
+	float effect_now = 0.0;
+	uint samples = max(frame.counts.z, 1u);
+	vec3 sun = frame.sun_direction.xyz;
+	for (uint s = 0u; s < samples; s++) {
+		// Sun: soft shadow through a cone of its angular size.
+		float n_dot_l = dot(normal, sun);
+		if (n_dot_l > 0.0 && frame.sun_color.w > 0.5) {
+			vec3 t, b;
+			basis(sun, t, b);
+			float r = sqrt(random(state)) * frame.sun_direction.w, phi = 6.2831853 * random(state);
+			vec3 towards = normalize(sun + (t * cos(phi) + b * sin(phi)) * r);
+			float seen = occluded(origin, towards, 200.0, mask) ? 0.0 : 1.0;
+			sun_now = max(sun_now, 0.0) + seen / float(samples);
+			lighting += sunlight(n_dot_l) * seen;
+			if (roughness > 0.0) specular += frame.sun_color.rgb * specular_ggx(normal, v, towards, max(sheen_roughness, SPHERE_ROUGHNESS), sheen_f0) * frame.tuning.w * seen;
+		}
+		float level;
+		vec3 sample_specular;
+		lighting += point_light(origin, normal, mask, state, level, v, fallback ? 0.0 : sheen_roughness, sheen_f0, sample_specular);
+		specular += sample_specular;
+		effect_now = level;
+
+		// Glossy surfaces: one GGX reflection ray (visible normals), weighted by Fresnel and masking.
+		if (reflects) {
+			float alpha = max(roughness * roughness, 0.0004);
+			// a streak's lobe is long along tf (towards the viewer) and thin across it
+			float alpha_t = alpha * (1.0 + 4.0 * streak), alpha_b = alpha * (1.0 - 0.8 * streak);
+			float lobe = streak > 0.0 ? sqrt(alpha_b) : roughness;
+			vec3 hn = ggx_vndf_aniso(v_tangent, alpha_t, alpha_b, random(state), random(state));
+			vec3 h = normalize(tf * hn.x + bf * hn.y + normal * hn.z);
+			vec3 l = reflect(-v, h);
+			float nl = dot(normal, l);
+			if (nl > 0.0 && dot(surface.geometric_normal, l) > 0.0) {
+				vec3 tint = mix(vec3(f0), albedo_seen, metal);
+				// (lamp spheres for true mirrors only: a streak ray finds them too rarely to pay the loop)
+				vec3 seen = reflection(origin, l, state, roughness < SPHERE_ROUGHNESS);
+				// Glossy rays find small bright emitters (lamp heads) only now and then: clamp those
+				// sparkles, harder the rougher the surface (light samples give its highlights).
+				// (streaks: a low cap and a long history smooth them into smears rather than sparkles)
+				float limit = streak > 0.0 ? 3.0 : mix(40.0, 0.4, smoothstep(0.05, 0.35, lobe));
+				float peak = max(seen.r, max(seen.g, seen.b));
+				if (peak > limit) seen *= limit / peak;
+				reflected += fresnel(tint, dot(v, h)) * smith_g1(nl, sqrt(alpha_t * alpha_b)) * seen;
+			}
+		}
+
+		// A cosine-weighted diffuse path. Each hit passes on its albedo's
+		// colour, adds its emission, the sun and a light reaching it; an
+		// escaping ray sees the sky.
+		vec3 throughput = vec3(1.0);
+		vec3 indirect = vec3(0.0);
+		vec3 p = origin, n = normal;
+		uint path_mask = mask;
+		for (int i = 0; i < BOUNCES; i++) {
+			vec3 t, b;
+			basis(n, t, b);
+			float r = sqrt(random(state)), phi = 6.2831853 * random(state);
+			vec3 direction = normalize(t * r * cos(phi) + b * r * sin(phi) + n * sqrt(max(0.0, 1.0 - r * r)));
+			Payload bounce = closest(p, direction, 80.0, path_mask, gl_RayFlagsNoneEXT, false);
+			if (bounce.found == 0u) {
+				indirect += throughput * sky(direction);
+				break;
+			}
+			Slot hit_look = slots[instance_slot(bounce.instance)];
+			vec3 bounce_albedo = hit_look.tint.rgb * surface_albedo(hit_look, bounce.uv, 2.0).rgb;
+			// Emission that rect lights already sample is not counted twice.
+			if ((hit_look.geometry.z & SLOT_LIGHT_EMITTER) == 0u) indirect += throughput * surface_emission(hit_look, bounce.uv, 2.0);
+			throughput *= bounce_albedo;
+			vec3 hit_normal = bounce.normal;
+			p = p + direction * bounce.distance + hit_normal * 0.03;
+			n = hit_normal;
+			path_mask = RAY_ALL;
+			vec3 incoming = vec3(0.0);
+			float hit_n_dot_l = dot(n, sun);
+			if (hit_n_dot_l > 0.0 && frame.sun_color.w > 0.5 && !occluded(p, sun, 200.0, RAY_ALL))
+				incoming += sunlight(hit_n_dot_l);
+			float bounce_level;
+			vec3 unused_specular;
+			incoming += point_light(p, n, RAY_ALL, state, bounce_level, v, 0.0, 0.04, unused_specular);
+			// Past the last hit, a share of the sky stands in for the rest.
+			if (i == BOUNCES - 1) incoming += frame.ambient.rgb * frame.ambient.w * frame.tuning.x;
+			indirect += throughput * incoming;
+			if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01) break;
+		}
+		// Firefly clamp: a bounce landing right beside a lamp (its head, a wall under a sconce) would
+		// otherwise leave single bright pixels the history cannot average away.
+		float indirect_peak = dot(indirect, vec3(0.3, 0.6, 0.1));
+		if (indirect_peak > INDIRECT_CLAMP) indirect *= INDIRECT_CLAMP / indirect_peak;
+		lighting += pt_hook_indirect(indirect);
+	}
+	lighting /= float(samples);
+	lighting = pt_hook_lighting(surface, lighting);
+	// Specular does not take the albedo: it has its own image, added after the relight.
+	vec3 spec_now = (specular * mix(vec3(1.0), albedo_seen, metal) + reflected * frame.sky_top.w) / float(samples);
+	spec_now += pt_hook_haze(eye, view_direction, surface.distance, state);
+
+	// Temporal accumulation, reprojected through the previous camera and
+	// rejected where the surface there differs (moved, uncovered).
+	vec4 clip = frame.previous_view_projection * vec4(world, 1.0);
+	float history = 0.0;
+	vec3 previous = vec3(0.0);
+	vec4 sun_sum = vec4(0.0);
+	vec4 spec_sum = vec4(0.0);
+	if (clip.w > 0.0 && (frame.info.w & 1u) == 0u) {
+		vec2 at = (clip.xy / clip.w * 0.5 + 0.5) * vec2(size) - 0.5;
+		ivec2 base = ivec2(floor(at));
+		vec2 f = at - vec2(base);
+		float expected = length(world - frame.previous_camera_position.xyz);
+		float total = 0.0;
+		vec4 sum = vec4(0.0);
+		for (int i = 0; i < 4; i++) {
+			ivec2 q = base + ivec2(i & 1, i >> 1);
+			if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) continue;
+			vec4 guide = imageLoad(previous_guide, q);
+			if (guide.w == 0.0) continue;
+			if (abs(guide.w - expected) > 0.03 * expected + 0.05 || dot(guide.xyz, normal) < 0.85) continue;
+			float w = ((i & 1) == 1 ? f.x : 1.0 - f.x) * ((i >> 1) == 1 ? f.y : 1.0 - f.y);
+			sum += imageLoad(previous_light, q) * w;
+			sun_sum += imageLoad(previous_sun, q) * w;
+			spec_sum += imageLoad(previous_spec, q) * w;
+			total += w;
+		}
+		if (total > 0.05) {
+			sum /= total;
+			previous = sum.rgb;
+			history = sum.a;
+			sun_sum /= total;
+			spec_sum /= total;
+		}
+	}
+	// A shadow arrived or left: the old light no longer holds here.
+	float sun_seen_before = sun_sum.r, sun_frames = sun_sum.g;
+	if (sun_now >= 0.0 && sun_frames >= 1.0 && abs(sun_now - sun_seen_before) > SUN_CHANGE) {
+		history = min(history, SUN_CHANGE_HISTORY);
+		sun_frames = min(sun_frames, 1.0);
+	}
+	// A light moved on, flashed or went out (a muzzle flash, the flashlight).
+	float effect_before = sun_sum.b;
+	float effect_change = abs(effect_now - effect_before) / max(max(effect_now, effect_before), EFFECT_FLOOR);
+	if (sun_sum.a > 0.5 && effect_change > EFFECT_CHANGE) history = min(history, effect_change > 2.0 * EFFECT_CHANGE ? 1.0 : EFFECT_CHANGE_HISTORY);
+	if (sun_now >= 0.0) {
+		sun_frames = min(sun_frames + 1.0, SUN_HISTORY);
+		imageStore(sun_out, pixel, vec4(mix(sun_seen_before, sun_now, 1.0 / sun_frames), sun_frames, effect_now, 1.0));
+	} else {
+		imageStore(sun_out, pixel, vec4(0.0, 0.0, effect_now, 1.0));
+	}
+	// Reflections move with the view (parallax), so their history is short; it is cut with the light's.
+	float spec_history = min(min(spec_sum.a, history) + 1.0, roughness < 0.1 ? MIRROR_HISTORY : (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY));
+	imageStore(spec_out, pixel, vec4(mix(spec_sum.rgb, spec_now, 1.0 / spec_history), spec_history));
+	// Skinned characters (fallback pixels) move under their light: a short history, so their lighting
+	// keeps up with them instead of trailing.
+	if (fallback && frame.limits.x > 0.0) history = min(history, frame.limits.x - 1.0);
+	history = min(history + 1.0, float(frame.counts.y));
+	vec3 result = mix(previous, lighting, 1.0 / history);
+	imageStore(light_out, pixel, vec4(result, history));
+	imageStore(guide_out, pixel, vec4(normal, distance_to_eye));
+}
+"""
+
+## Edge-aware a-trous smoothing of the lighting; the last pass relights the
+## raster colour: albedo * traced + emission + specular, then the fog the
+## raster left out under the contract.
+const FILTER := """
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0, rgba16f) uniform readonly image2D source;
+layout(set = 1, binding = 1, rgba16f) uniform readonly image2D guide;
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D target;
+layout(set = 1, binding = 3, rgba16f) uniform image2D color;
+layout(set = 1, binding = 4, rgba16f) uniform readonly image2D primary_surface;
+layout(set = 1, binding = 5, rgba16f) uniform readonly image2D specular;
+layout(push_constant, std430) uniform Push {
+	int step;
+	int last;
+	int pad0;
+	int pad1;
+} push;
+
+#ifndef SPEC_BLUR_X
+#define SPEC_BLUR_X 1
+#endif
+#ifndef SPEC_BLUR_Y
+#define SPEC_BLUR_Y 1
+#endif
+#ifndef SPEC_ROLLOFF
+#define SPEC_ROLLOFF 1.5   // highlights roll off instead of burning out; 0 = off
+#endif
+
+const float KERNEL[3] = float[](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
+
+// Godot's exponential depth fog (scene_forward_clustered: fog_process).
+vec3 fogged(vec3 c, float d) {
+	if (frame.fog.w <= 0.0 || d <= 0.0) return c;
+	float amount = 1.0 - exp(min(0.0, -d * frame.fog.w));
+	return mix(c, frame.fog.rgb, amount);
+}
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(frame.info.yz);
+	if (pixel.x >= size.x || pixel.y >= size.y) return;
+	vec4 g = imageLoad(guide, pixel);
+	vec4 center = imageLoad(source, pixel);
+	bool debug = (frame.info.w & 4u) != 0u;
+	if (g.w == 0.0) {
+		if (push.last == 0) imageStore(target, pixel, center);
+		else if ((frame.info.w & 2u) != 0u) imageStore(color, pixel, vec4(0.02, 0.02, 0.03, 1.0));  // untraced
+		else if (g.x > 0.0) {
+			vec4 c = imageLoad(color, pixel);
+			imageStore(color, pixel, vec4(fogged(c.rgb, g.x), c.a));
+		}
+		return;
+	}
+	vec3 filtered = center.rgb;
+	if (!debug) {
+		float d = g.w;
+		float luminance = dot(center.rgb, vec3(0.299, 0.587, 0.114));
+		float sigma = 0.3 * (luminance + 0.02) * mix(4.0, 1.0, clamp(center.a / 16.0, 0.0, 1.0));
+		vec3 sum = vec3(0.0);
+		float total = 0.0;
+		for (int y = -2; y <= 2; y++) {
+			for (int x = -2; x <= 2; x++) {
+				ivec2 q = pixel + ivec2(x, y) * push.step;
+				if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) continue;
+				vec4 gq = imageLoad(guide, q);
+				if (gq.w == 0.0) continue;
+				vec3 s = imageLoad(source, q).rgb;
+				float w = KERNEL[abs(x)] * KERNEL[abs(y)];
+				w *= pow(max(dot(gq.xyz, g.xyz), 0.0), 32.0);
+				w *= exp(-abs(gq.w - d) / (0.01 * d * float(push.step) + 0.02));
+				w *= exp(-abs(dot(s, vec3(0.299, 0.587, 0.114)) - luminance) / sigma);
+				sum += s * w;
+				total += w;
+			}
+		}
+		filtered = total > 0.0 ? sum / total : center.rgb;
+	}
+	if (push.last == 0) {
+		imageStore(target, pixel, vec4(filtered, center.a));
+		return;
+	}
+	vec4 c = imageLoad(color, pixel);
+	if (debug) c.rgb = filtered;
+	else if ((frame.info.w & 2u) != 0u) c.rgb = filtered * frame.tuning.z;  // lighting view
+	else {
+		// The raster drew albedo (decals included) plus emission: split the
+		// emission off by the traced surface's own, relight the rest.
+		vec3 emission = min(imageLoad(primary_surface, pixel).rgb, c.rgb);
+		vec3 painted = c.rgb - emission;
+		// Reflections: a small edge-aware blur over their short history.
+		vec3 spec = vec3(0.0);
+		float spec_total = 0.0;
+		for (int y = -SPEC_BLUR_Y; y <= SPEC_BLUR_Y; y++) {
+			for (int x = -SPEC_BLUR_X; x <= SPEC_BLUR_X; x++) {
+				ivec2 q = pixel + ivec2(x, y);
+				if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) continue;
+				vec4 gq = imageLoad(guide, q);
+				if (gq.w == 0.0) continue;
+				float w = (x == 0 && y == 0 ? 1.0 : 0.5) * pow(max(dot(gq.xyz, g.xyz), 0.0), 16.0)
+					* exp(-abs(gq.w - g.w) / (0.01 * g.w + 0.02));
+				spec += imageLoad(specular, q).rgb * w;
+				spec_total += w;
+			}
+		}
+		if (spec_total > 0.0) spec /= spec_total;
+		spec /= 1.0 + dot(spec, vec3(0.3, 0.6, 0.1)) * SPEC_ROLLOFF;
+		c.rgb = fogged(painted * filtered + emission + spec, g.w);
+	}
+	imageStore(color, pixel, c);
+}
+"""
+
+## Every program's source by stage for one game's setup (see pt_effect.gd):
+## "defines" and "hooks" are GLSL, "user_vec4" the size of frame.user[].
+static func sources(setup: Dictionary) -> Dictionary:
+	var head := "#version 460\n"
+	var defines := "#define PT_USER_VEC4 %d\n%s\n" % [maxi(int(setup.get("user_vec4", 0)), 1), setup.get("defines", "")]
+	var ray_head := head + "#extension GL_EXT_ray_tracing : require\n" + defines + FRAME + SCENE
+	return {"expand": EXPAND, "skin": SKIN, "filter": head + defines + FRAME + FILTER,
+		"raygen": ray_head + LIBRARY + String(setup.get("hooks", "")) + "\n" + DEFAULT_HOOKS + RAYGEN,
+		"closest_hit": ray_head + CLOSEST_HIT, "miss": ray_head + MISS}
