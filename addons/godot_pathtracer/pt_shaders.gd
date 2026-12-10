@@ -349,6 +349,9 @@ layout(set = 1, binding = 15, rg16f) uniform writeonly image2D moment_out;
 #ifndef PT_ONE_SAMPLE
 #define PT_ONE_SAMPLE 0   // 1: never more than one sample a pixel and frame, which is about 15% faster than asking for one
 #endif
+#ifndef PT_MATTE
+#define PT_MATTE 0   // 1: nothing mirrors, shines or is glass, so the code for that is left out
+#endif
 #ifndef PT_SOLID_SHADOWS
 #define PT_SOLID_SHADOWS 0   // 1: what is cut away throws the shadow of the whole (faster where much is)
 #endif
@@ -1093,6 +1096,12 @@ float pt_hook_history(PtSurface s, float history) { return history; }
 ## the scene does not hold, uses the raster's own position and normal), lights
 ## it and accumulates the result over frames.
 const RAYGEN := """
+// Whether anything is ever seen on top of the diffuse light.
+#if PT_MATTE != 0 && !defined(PT_HOOK_SHINE) && !defined(PT_HOOK_HAZE)
+#define SHINES 0
+#else
+#define SHINES 1
+#endif
 void main() {
 	ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
 	ivec2 size = ivec2(frame.info.yz);
@@ -1248,10 +1257,10 @@ void main() {
 	imageStore(primary_out, pixel, vec4(surface.emission, surface.tag));
 	imageStore(surface_out, pixel, vec4(normal, distance_to_eye));
 	if (!lit) return;
-	float roughness = surface.roughness;
+	float roughness = PT_MATTE != 0 ? 0.0 : surface.roughness;
 	float f0 = surface.f0;
 	float metal = surface.metal;
-	float sheen_roughness = surface.sheen_roughness;
+	float sheen_roughness = PT_MATTE != 0 ? 0.0 : surface.sheen_roughness;
 	float sheen_f0 = surface.sheen_f0;
 
 	PtLight gathered = PtLight(vec3(0.0), vec3(0.0), vec3(0.0));
@@ -1261,8 +1270,8 @@ void main() {
 	vec3 v = -view_direction;
 	// The raster colour is albedo (+ emission): metals tint their reflections with it.
 	vec3 albedo_seen = max(imageLoad(raster_color, pixel).rgb - surface.emission, vec3(0.0));
-	bool seen_through = !fallback && (slots[surface.slot].geometry.z & SLOT_GLASS) != 0u;
-	bool reflects = !fallback && !seen_through && roughness < REFLECT_ROUGHNESS && frame.sky_top.w > 0.0;
+	bool seen_through = PT_MATTE == 0 && !fallback && (slots[surface.slot].geometry.z & SLOT_GLASS) != 0u;
+	bool reflects = PT_MATTE == 0 && !fallback && !seen_through && roughness < REFLECT_ROUGHNESS && frame.sky_top.w > 0.0;
 	vec3 tf, bf;
 	basis(normal, tf, bf);
 	vec3 v_tangent = vec3(dot(v, tf), dot(v, bf), max(dot(v, normal), 1e-4));
@@ -1454,7 +1463,7 @@ void main() {
 			float w = ((i & 1) == 1 ? f.x : 1.0 - f.x) * ((i >> 1) == 1 ? f.y : 1.0 - f.y);
 			sum += imageLoad(previous_light, q) * w;
 			sun_sum += imageLoad(previous_sun, q) * w;
-			spec_sum += imageLoad(previous_spec, q) * w;
+			if (SHINES != 0) spec_sum += imageLoad(previous_spec, q) * w;
 			moment += imageLoad(previous_moment, q).r * w;
 			total += w;
 		}
@@ -1486,7 +1495,7 @@ void main() {
 	// Reflections move with the view (parallax), so their history is short; it is cut with the light's.
 	// What is seen through glass moves otherwise than the glass does.
 	bool steady = seen_through && length((before - uv) * vec2(size)) < 0.25;
-	float spec_history = min(min(spec_sum.a, history) + 1.0, seen_through ? (steady ? SPEC_HISTORY : MIRROR_HISTORY) : (roughness < 0.1 ? MIRROR_HISTORY : (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY)));
+	float spec_history = min(min(spec_sum.a, history) + 1.0, seen_through ? (steady ? SPEC_HISTORY : MIRROR_HISTORY) : (PT_MATTE == 0 && roughness < 0.1 ? MIRROR_HISTORY : (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY)));
 	imageStore(spec_out, cell, vec4(mix(spec_sum.rgb, spec_now, 1.0 / spec_history), spec_history));
 	// Skinned characters (fallback pixels) move under their light: a short history, so their lighting
 	// keeps up with them instead of trailing.
@@ -1537,7 +1546,9 @@ bool together(ivec2 a, ivec2 b) {
 }
 
 float alike(vec4 a, vec4 b, float reach) {
-	return pow(max(dot(a.xyz, b.xyz), 0.0), 32.0) * exp(-abs(a.w - b.w) / (0.01 * b.w * reach + 0.02));
+	float facing = max(dot(a.xyz, b.xyz), 0.0);
+	facing *= facing; facing *= facing; facing *= facing; facing *= facing; facing *= facing;   // to the 32nd
+	return facing * exp(-abs(a.w - b.w) / (0.01 * b.w * reach + 0.02));
 }
 
 // How much a pixel's brightness still wavers (variance of the average).
@@ -1574,25 +1585,29 @@ void main() {
 	vec4 g = imageLoad(guide, pixel);
 	vec4 center = imageLoad(source, pixel);
 	if (g.w == 0.0) {
-		imageStore(target, pixel, vec4(center.rgb, 0.0));
+		imageStore(target, pixel, vec4(center.rgb, -1.0));
 		return;
 	}
 	float l = dot(center.rgb, LUMINANCE);
 	// The noise at a pixel is itself noisy: average it over its neighbours.
-	float wavering = 0.0, around = 0.0;
+	float wavering = 0.0, around = 0.0, own = 0.0;
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {
 			ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
-			vec4 gq = imageLoad(guide, q);
-			if (gq.w == 0.0) continue;
-			float w = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
 			vec4 cq = imageLoad(source, q);
-			wavering += (push.first != 0 ? noise(q, size, gq, cq) : cq.a) * w;
+			float seen = cq.a;   // what the pass before left, below 0 where there is nothing
+			if (push.first != 0) {
+				vec4 gq = imageLoad(guide, q);
+				seen = gq.w == 0.0 ? -1.0 : noise(q, size, gq, cq);
+			}
+			if (seen < 0.0) continue;
+			if (x == 0 && y == 0) own = seen;
+			float w = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+			wavering += seen * w;
 			around += w;
 		}
 	}
 	wavering /= max(around, 1.0);
-	float own = push.first != 0 ? noise(pixel, size, g, center) : center.a;
 	float sigma = FILTER_STRENGTH * sqrt(wavering) + 0.01 * (l + 0.02);
 	vec3 sum = vec3(0.0);
 	float total = 0.0, spread = 0.0;
