@@ -76,6 +76,9 @@ layout(set = 0, binding = 6, std430) readonly buffer Lights { vec4 lights[]; };
 // Triangles of glowing surfaces, by corner / 3: an alias table that picks one by its area (Vose).
 layout(set = 0, binding = 9, std430) readonly buffer Glows { vec2 glows[]; };
 layout(set = 0, binding = 7) uniform sampler2D sky_picture;   // all round, linear (see sky_at)
+#if PT_SHEETS > 0
+layout(set = 0, binding = 10) uniform sampler2DArray sheets;   // textures kept at their own size
+#endif
 #if PT_USER_TEXTURES > 0
 layout(set = 0, binding = 8) uniform sampler2D user_textures[PT_USER_TEXTURES];   // the game's own, for its hooks
 #endif
@@ -158,6 +161,15 @@ vec2 world_uv(Slot look, vec3 p, vec3 n) {
 }
 
 vec4 sample_layer(uint layer, vec2 uv, float lod, uint flags) {
+#if PT_SHEETS > 0
+	if ((layer & 0x80000000u) != 0u) {
+		// On a sheet, in its corner: which (bits 0-7) and its size less one (8-19, 20-30).
+		vec2 size = vec2(float((layer >> 8u) & 4095u), float((layer >> 20u) & 2047u)) + 1.0;
+		uv = (flags & SLOT_CLAMP_UV) != 0u ? clamp(uv, 0.0, 1.0) : fract(uv);
+		uv = clamp(uv * size, vec2(0.5), size - 0.5) / vec2(textureSize(sheets, 0).xy);
+		return textureLod(sheets, vec3(uv, float(layer & 255u)), 0.0);
+	}
+#endif
 	if ((flags & SLOT_CLAMP_UV) != 0u) {
 		vec2 edge = 0.5 / vec2(textureSize(albedo, int(lod)).xy);
 		uv = clamp(uv, edge, 1.0 - edge);
@@ -305,8 +317,8 @@ layout(set = 1, binding = 11, rgba16f) uniform writeonly image2D spec_out;
 // The raster's motion vectors: where the surface was last frame, less where it is (screen UV).
 layout(set = 1, binding = 13) uniform sampler2D motion;
 // The lighting's brightness squared, averaged over its history: with the average it gives the noise left.
-layout(set = 1, binding = 14, r16f) uniform readonly image2D previous_moment;
-layout(set = 1, binding = 15, r16f) uniform writeonly image2D moment_out;
+layout(set = 1, binding = 14, rg16f) uniform readonly image2D previous_moment;
+layout(set = 1, binding = 15, rg16f) uniform writeonly image2D moment_out;
 
 #define BOUNCES int(frame.counts.w)
 #ifndef BOUNCE_REACH
@@ -349,6 +361,9 @@ layout(set = 1, binding = 15, r16f) uniform writeonly image2D moment_out;
 #endif
 #ifndef EFFECT_FLOOR
 #define EFFECT_FLOOR 0.05
+#endif
+#ifndef PT_SEPARATE_SURFACES
+#define PT_SEPARATE_SURFACES 0   // 1: light is never smoothed from one object to another (flat cards that face alike)
 #endif
 #ifndef SPHERE_ROUGHNESS
 #define SPHERE_ROUGHNESS 0.2   // below this a reflection ray sees lamps as glowing spheres; above it they come from light samples
@@ -1364,6 +1379,8 @@ void main() {
 	}
 	float history = 0.0;
 	float moment = 0.0;
+	// Tells surfaces apart for the smoothing, see PT_SEPARATE_SURFACES.
+	float own_mark = fallback ? 0.0 : float((surface.slot * 37u + surface.instance_byte * 101u) % 1021u + 1u);
 	vec3 previous = vec3(0.0);
 	vec4 sun_sum = vec4(0.0);
 	vec4 spec_sum = vec4(0.0);
@@ -1379,6 +1396,9 @@ void main() {
 			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pt_trace_size()))) continue;
 			vec4 guide = imageLoad(previous_guide, q);
 			if (guide.w == 0.0) continue;
+#if PT_SEPARATE_SURFACES
+			if (imageLoad(previous_moment, q).g != own_mark) continue;
+#endif
 			if (abs(guide.w - expected) > 0.03 * expected + 0.05 || dot(guide.xyz, normal) < 0.85) continue;
 			float w = ((i & 1) == 1 ? f.x : 1.0 - f.x) * ((i >> 1) == 1 ? f.y : 1.0 - f.y);
 			sum += imageLoad(previous_light, q) * w;
@@ -1426,7 +1446,7 @@ void main() {
 	vec3 result = mix(previous, lighting, 1.0 / history);
 	imageStore(light_out, cell, vec4(result, history));
 	float bright = dot(lighting, vec3(0.299, 0.587, 0.114));
-	imageStore(moment_out, cell, vec4(mix(moment, bright * bright, 1.0 / history)));
+	imageStore(moment_out, cell, vec4(mix(moment, bright * bright, 1.0 / history), own_mark, 0.0, 0.0));
 	imageStore(guide_out, cell, vec4(normal, distance_to_eye));
 }
 """
@@ -1441,7 +1461,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0, rgba16f) uniform readonly image2D source;
 layout(set = 1, binding = 1, rgba16f) uniform readonly image2D guide;
 layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D target;
-layout(set = 1, binding = 3, r16f) uniform readonly image2D moment;
+layout(set = 1, binding = 3, rg16f) uniform readonly image2D moment;
 layout(push_constant, std430) uniform Push {
 	int step;
 	int first;
@@ -1449,12 +1469,20 @@ layout(push_constant, std430) uniform Push {
 	int pad2;
 } push;
 
+#ifndef PT_SEPARATE_SURFACES
+#define PT_SEPARATE_SURFACES 0   // 1: light is never smoothed from one object to another (flat cards that face alike)
+#endif
 #ifndef FILTER_STRENGTH
 #define FILTER_STRENGTH 3.0   // how many times the noise left a difference may be and still be blurred
 #endif
 
 const float KERNEL[3] = float[](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
 const vec3 LUMINANCE = vec3(0.299, 0.587, 0.114);
+
+// Whether two pixels show the same object.
+bool together(ivec2 a, ivec2 b) {
+	return PT_SEPARATE_SURFACES == 0 || imageLoad(moment, a).g == imageLoad(moment, b).g;
+}
 
 float alike(vec4 a, vec4 b, float reach) {
 	return pow(max(dot(a.xyz, b.xyz), 0.0), 32.0) * exp(-abs(a.w - b.w) / (0.01 * b.w * reach + 0.02));
@@ -1473,7 +1501,7 @@ float noise(ivec2 pixel, ivec2 size, vec4 g, vec4 center) {
 				ivec2 q = pixel + ivec2(x, y);
 				if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
 				vec4 gq = imageLoad(guide, q);
-				if (gq.w == 0.0) continue;
+				if (gq.w == 0.0 || !together(pixel, q)) continue;
 				float w = alike(gq, g, 2.0);
 				float lq = dot(imageLoad(source, q).rgb, LUMINANCE);
 				m1 += lq * w;
@@ -1521,7 +1549,7 @@ void main() {
 			ivec2 q = pixel + ivec2(x, y) * push.step;
 			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
 			vec4 gq = imageLoad(guide, q);
-			if (gq.w == 0.0) continue;
+			if (gq.w == 0.0 || !together(pixel, q)) continue;
 			vec4 c = imageLoad(source, q);
 			float w = KERNEL[abs(x)] * KERNEL[abs(y)] * alike(gq, g, float(push.step));
 			w *= exp(-abs(dot(c.rgb, LUMINANCE) - l) / sigma);
@@ -1671,8 +1699,8 @@ vec3 pt_hook_composite(PtPixel p) {
 ## size of frame.user[], "user_textures" how many textures the game brings.
 static func sources(setup: Dictionary) -> Dictionary:
 	var head := "#version 460\n"
-	var defines := "#define PT_GLOWS %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
-		int(bool(setup.get("glows", false))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
+	var defines := "#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
+		int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
 	var ray_head := head + "#extension GL_EXT_ray_tracing : require\n" + defines + FRAME + SCENE
 	var screen_head := head + defines + FRAME
 	return {"expand": head + defines + FRAME.replace("set = 0, binding = 0", "set = 1, binding = 0") + EXPAND.replace("//DEFORM", String(setup.get("deform", ""))),

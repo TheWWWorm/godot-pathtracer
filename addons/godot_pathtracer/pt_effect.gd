@@ -19,6 +19,9 @@ extends CompositorEffect
 ##   vertices, corners, objects  geometry budget
 ##   lights                      light budget
 ##   layer_size, layers          texture array (square RGBA8 layers)
+##   sheet_size, sheets          room for that many textures kept at their own size, up
+##                               to sheet_size a side (looks with "native"); 16 MB each
+##                               at 2048, and at most 255
 ##   motion                      false to do without the raster's motion vectors
 ##   glows                       true to light the scene from glowing surfaces (frame.glows)
 ##   nearest                     true for nearest texels (pixel art), else linear
@@ -96,6 +99,8 @@ var history_reset := true
 var light_limit := 160
 var layer_size := 256
 var layers := 128
+var sheet_size := 2048
+var sheets := 0
 var object_capacity := 4096
 var _vertex_capacity := 1 << 20
 var _corner_capacity := 2 << 20
@@ -152,6 +157,7 @@ var _slot_buffer := RID()
 var _frame_buffer := RID()
 var _light_buffer := RID()
 var _albedo := RID()
+var _sheets := RID()
 var _sampler := RID()
 var _nearest := RID()
 var _smooth := RID()
@@ -213,6 +219,8 @@ func _init(setup := {}) -> void:
 	light_limit = int(setup.get("lights", light_limit))
 	layer_size = int(setup.get("layer_size", layer_size))
 	layers = int(setup.get("layers", layers))
+	sheet_size = mini(int(setup.get("sheet_size", sheet_size)), 2048)
+	sheets = mini(int(setup.get("sheets", sheets)), 255)
 	_layer_mipmaps = 1 + int(floor(log(float(layer_size)) / log(2.0) + 0.001))
 	nearest_texels = bool(setup.get("nearest", false))
 	_user_vec4 = maxi(int(setup.get("user_vec4", 0)), 1)
@@ -273,6 +281,10 @@ func submit(ops: Array, instances: Array, frame: Dictionary) -> void:
 
 func reset_history() -> void:
 	if not _closed: _pending_history_reset = true
+
+## One sheet: sheet_size square RGBA8.
+func queue_sheet(sheet: int, data: PackedByteArray) -> void:
+	if not _closed and state() != FAILED: _pending_ops.append(["sheet", sheet, data])
 
 ## One texture layer: layer_size square RGBA8 with every mipmap.
 func queue_layer(layer: int, data: PackedByteArray) -> void:
@@ -480,6 +492,13 @@ func _prepare() -> bool:
 	format.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_SRGB
 	format.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
 	_albedo = _rd.texture_create(format, RDTextureView.new())
+	if sheets > 0:
+		format.width = sheet_size
+		format.height = sheet_size
+		format.array_layers = sheets
+		format.mipmaps = 1
+		_sheets = _rd.texture_create(format, RDTextureView.new())
+		if not _sheets.is_valid(): return false
 	# Linear between mips either way: bounces read a blurred mip, cutouts the base level.
 	var texels := RenderingDevice.SAMPLER_FILTER_NEAREST if nearest_texels else RenderingDevice.SAMPLER_FILTER_LINEAR
 	var sampler := RDSamplerState.new()
@@ -524,7 +543,7 @@ func _resize(size: Vector2i, scale: int) -> bool:
 	format.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 	for image_name: String in CELL_IMAGES + PIXEL_IMAGES:
 		var cells := (size + Vector2i(scale - 1, scale - 1)) / scale if image_name in CELL_IMAGES else size
-		format.format = RenderingDevice.DATA_FORMAT_R16_SFLOAT if image_name.begins_with("moment") else RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+		format.format = RenderingDevice.DATA_FORMAT_R16G16_SFLOAT if image_name.begins_with("moment") else RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
 		format.width = cells.x
 		format.height = cells.y
 		var image := _rd.texture_create(format, RDTextureView.new())
@@ -590,6 +609,8 @@ func _apply_ops(ops: Array) -> void:
 	for op: Array in ops:
 		match op[0]:
 			"reset": _clear_scene(op[1])
+			"sheet":
+				if _rd.texture_update(_sheets, op[1], op[2]) != OK: push_warning("Path tracing: texture sheet upload failed")
 			"layer":
 				if _rd.texture_update(_albedo, op[1], op[2]) != OK: push_warning("Path tracing: texture layer upload failed")
 			"define": _define(op)
@@ -1035,9 +1056,15 @@ func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictio
 	tlas.uniform_type = RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE
 	tlas.binding = 1
 	tlas.add_id(_tlas)
+	var sheet := RDUniform.new()
+	sheet.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+	sheet.binding = 10
+	sheet.add_id(_sampler)
+	sheet.add_id(_sheets)
 	var frame_block := frame_uniform()
 	var common: Array[RDUniform] = [frame_block, tlas, _storage(2, _corners), _storage(3, _corner_uv), _storage(4, _slot_buffer), albedo, _storage(6, _light_buffer),
 		_storage(9, _glows), _sampled(7, _sky if _sky.is_valid() else _black, _smooth)]
+	if sheets > 0: common.append(sheet)
 	if _user_textures > 0:
 		var textures := RDUniform.new()
 		textures.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
@@ -1139,7 +1166,7 @@ func _free_all() -> void:
 	_clear_scene()
 	var owned: Array[RID] = [_tlas, _sbt, _expand_pipeline, _skin_pipeline, _trace_pipeline, _filter_pipeline, _composite_pipeline,
 		_expand_shader, _skin_shader, _trace_shader, _filter_shader, _composite_shader,
-		_source, _source_uv, _indices, _corner_uv, _jobs, _corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sampler, _nearest, _smooth, _black, _sky, _deforms, _glows]
+		_source, _source_uv, _indices, _corner_uv, _jobs, _corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sheets, _sampler, _nearest, _smooth, _black, _sky, _deforms, _glows]
 	_sky_image = null
 	_free_images()
 	for rid in owned:
@@ -1149,7 +1176,7 @@ func _free_all() -> void:
 	_tlas_capacity = 0
 	for rid_name: StringName in [&"_expand_shader", &"_expand_pipeline", &"_skin_shader", &"_skin_pipeline", &"_trace_shader", &"_trace_pipeline",
 			&"_filter_shader", &"_filter_pipeline", &"_composite_shader", &"_composite_pipeline", &"_source", &"_source_uv", &"_indices", &"_corners", &"_corner_uv", &"_jobs",
-			&"_slot_buffer", &"_frame_buffer", &"_light_buffer", &"_albedo", &"_sampler", &"_nearest", &"_smooth", &"_black", &"_sky", &"_deforms", &"_glows"]:
+			&"_slot_buffer", &"_frame_buffer", &"_light_buffer", &"_albedo", &"_sheets", &"_sampler", &"_nearest", &"_smooth", &"_black", &"_sky", &"_deforms", &"_glows"]:
 		set(rid_name, RID())
 	_mutex.lock()
 	_ready_state = UNTRIED

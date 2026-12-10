@@ -9,6 +9,8 @@ extends RefCounted
 ##   scene.release(id)
 ##
 ## A look is a Dictionary, every key optional:
+##   native (bool)                      keeps the texture at its own size, on a sheet (the
+##                                      effect's setup needs "sheets"): pixel art on cards
 ##   texture (Texture2D), tint (linear Color), cutoff (0 = opaque)
 ##   roughness, f0, metallic            finish of reflections and highlights
 ##   emission (linear Color), emission_energy, emission_texture
@@ -41,6 +43,9 @@ var _layer_textures := {}  # layer -> Texture2D
 var _layer_users := {}     # layer -> users
 var _next_layer := 0
 var _free_layers: Array[int] = []
+var _next_sheet := 0
+var _free_sheets: Array[int] = []
+var _sheet_codes := {}     # layer (from effect.layers on) -> what the shader takes for it
 var _layers_warned := false
 var _arrays_cache := {}    # "mesh:surface" -> arrays
 static var _average_cache := {}
@@ -67,6 +72,9 @@ func clear() -> void:
 	_layer_users.clear()
 	_next_layer = 0
 	_free_layers.clear()
+	_next_sheet = 0
+	_free_sheets.clear()
+	_sheet_codes.clear()
 	_arrays_cache.clear()
 
 func surface_count() -> int:
@@ -276,6 +284,7 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 		look["tint"] = Color.WHITE.lerp(colour, clampf(colour.a * 2.0, 0.0, 1.0))
 		look["texture"] = null
 		look.erase("cutoff")
+	if material.has_meta("pt_native"): look["native"] = true
 	if material.emission_enabled:
 		look["emission_multiply"] = material.emission_operator == BaseMaterial3D.EMISSION_OP_MULTIPLY
 		look["emission"] = material.emission.srgb_to_linear()
@@ -295,7 +304,8 @@ func _material(look: Dictionary) -> Array:
 	flags |= clampi(int(round(float(look.get("metallic", 0.0)) * 7.0)), 0, 7) << 21
 	var held := []
 	var texture: Texture2D = look.get("texture")
-	var albedo := _layer(texture)
+	var native: bool = look.get("native", false)
+	var albedo := _layer(texture, native)
 	if albedo[0] >= 0: held.append(albedo[0])
 	var tint: Color = look.get("tint", Color.WHITE)
 	if albedo[0] < 0 and texture != null:
@@ -309,7 +319,7 @@ func _material(look: Dictionary) -> Array:
 	var emission_layer := -1
 	if energy > 0.0 and (emission.r + emission.g + emission.b > 0.0 or emission_texture != null):
 		flags |= Effect.SURFACE_EMISSION
-		var glow := _layer(emission_texture)
+		var glow := _layer(emission_texture, native)
 		if glow[0] >= 0:
 			held.append(glow[0])
 			emission_layer = glow[0]
@@ -331,7 +341,7 @@ func _material(look: Dictionary) -> Array:
 		more[i] = map[0]
 	var words: Array = look.get("words", [])
 	for i in mini(words.size(), 2): more[2 + i] = words[i]
-	return [record(albedo[0], emission_layer, flags, tint, cutoff, emission, energy, uv, more), held]
+	return [record(_sheet_codes.get(albedo[0], albedo[0]), _sheet_codes.get(emission_layer, emission_layer), flags, tint, cutoff, emission, energy, uv, more), held]
 
 ## A slot record as pt_shaders.gd reads it (struct Slot).
 static func record(layer: int, emission_layer: int, flags: int, tint: Color, cutoff: float, emission: Color, energy: float, uv: Vector4, more := PackedInt32Array([-1, -1, 0, 0])) -> PackedByteArray:
@@ -390,31 +400,50 @@ static func sky_image(environment: Environment, width := 256) -> Image:
 
 ## The texture-array layer of a texture (uploaded on first use) and whether its
 ## alpha cuts: [layer (-1 none), alpha]. The caller holds one use of the layer.
-func _layer(texture: Texture2D) -> Array:
+func _layer(texture: Texture2D, native := false) -> Array:
 	if texture == null: return [-1, false]
 	if _layers.has(texture):
 		var known: Array = _layers[texture]
 		if known[0] >= 0: _layer_users[known[0]] = int(_layer_users.get(known[0], 0)) + 1
 		return known
-	var image := _layer_image(texture)
+	var image := _plain(texture)
 	if image == null: return [-1, false]
 	var alpha := image.detect_alpha() != Image.ALPHA_NONE
-	var layer := -1
-	if not _free_layers.is_empty(): layer = _free_layers.pop_back()
-	elif _next_layer < _effect.layers:
-		layer = _next_layer
-		_next_layer += 1
+	var layer := _sheet(image) if native else -1
 	if layer < 0:
-		if not _layers_warned:
-			_layers_warned = true
-			push_warning("Path tracing: more than %d textures; the rest are traced in their average colour" % _effect.layers)
-		return [-1, alpha]
-	image.generate_mipmaps()
-	_effect.queue_layer(layer, image.get_data())
+		if not _free_layers.is_empty(): layer = _free_layers.pop_back()
+		elif _next_layer < _effect.layers:
+			layer = _next_layer
+			_next_layer += 1
+		if layer < 0:
+			if not _layers_warned:
+				_layers_warned = true
+				push_warning("Path tracing: more than %d textures; the rest are traced in their average colour" % _effect.layers)
+			return [-1, alpha]
+		image.resize(_effect.layer_size, _effect.layer_size, Image.INTERPOLATE_NEAREST if _effect.nearest_texels else Image.INTERPOLATE_LANCZOS)
+		image.generate_mipmaps()
+		_effect.queue_layer(layer, image.get_data())
 	_layers[texture] = [layer, alpha]
 	_layer_textures[layer] = texture
 	_layer_users[layer] = 1
 	return [layer, alpha]
+
+## Puts an image on a sheet of its own; -1 where it does not fit or none is left.
+func _sheet(image: Image) -> int:
+	var size := image.get_size()
+	if maxi(size.x, size.y) > _effect.sheet_size: return -1
+	var sheet := -1
+	if not _free_sheets.is_empty(): sheet = _free_sheets.pop_back()
+	elif _next_sheet < _effect.sheets:
+		sheet = _next_sheet
+		_next_sheet += 1
+	if sheet < 0: return -1
+	var whole := Image.create(_effect.sheet_size, _effect.sheet_size, false, Image.FORMAT_RGBA8)
+	whole.blit_rect(image, Rect2i(Vector2i.ZERO, size), Vector2i.ZERO)
+	_effect.queue_sheet(sheet, whole.get_data())
+	var code := sheet | (size.x - 1) << 8 | (size.y - 1) << 20
+	_sheet_codes[_effect.layers + sheet] = code - 0x80000000   # bit 31 set, as a signed number
+	return _effect.layers + sheet
 
 func _release_layer(layer: int) -> void:
 	if not _layer_users.has(layer): return
@@ -423,7 +452,8 @@ func _release_layer(layer: int) -> void:
 	_layer_users.erase(layer)
 	_layers.erase(_layer_textures.get(layer))
 	_layer_textures.erase(layer)
-	_free_layers.append(layer)
+	if _sheet_codes.erase(layer): _free_sheets.append(layer - _effect.layers)
+	else: _free_layers.append(layer)
 
 static func _plain(texture: Texture2D) -> Image:
 	var image := texture.get_image()
@@ -432,12 +462,6 @@ static func _plain(texture: Texture2D) -> Image:
 	if image.is_compressed(): image.decompress()
 	image.clear_mipmaps()
 	image.convert(Image.FORMAT_RGBA8)
-	return image
-
-func _layer_image(texture: Texture2D) -> Image:
-	var image := _plain(texture)
-	if image != null:
-		image.resize(_effect.layer_size, _effect.layer_size, Image.INTERPOLATE_NEAREST if _effect.nearest_texels else Image.INTERPOLATE_LANCZOS)
 	return image
 
 ## A texture's average colour in linear light.

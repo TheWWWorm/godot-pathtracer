@@ -33,6 +33,7 @@ func _run_features() -> void:
 	await _check_glow()
 	await _check_glass()
 	await _check_maps()
+	await _check_native()
 	await _check_orthographic()
 	await _check_hooks()
 	_finish()
@@ -282,6 +283,34 @@ func _check_maps() -> void:
 	_sun.rotation_degrees = Vector3(-55, 30, 0)
 	_result("a normal map turns a surface to the light", lit[2] > lit[1] * 1.1 and lit[0] < lit[1] * 0.9, "%.3f left, %.3f flat, %.3f right" % lit)
 
+## A texture of fine stripes stays sharp in a mirror when it keeps its own size.
+func _check_native() -> void:
+	var stripes := Image.create(600, 40, false, Image.FORMAT_RGBA8)
+	for x in 600:
+		for y in 40: stripes.set_pixel(x, y, Color.WHITE if x / 10 % 2 == 0 else Color.BLACK)
+	var sharp := []
+	for native: bool in [false, true]:
+		await _clear(0.0, Color(0.8, 0.8, 0.8))
+		_tracer.resolution_scale = 1
+		var striped := _material(Color.WHITE)
+		striped.albedo_texture = ImageTexture.create_from_image(stripes)
+		striped.emission_enabled = true
+		striped.emission = Color.BLACK
+		striped.emission_texture = striped.albedo_texture
+		if native: striped.set_meta("pt_native", true)
+		var quad := QuadMesh.new()
+		quad.size = Vector2(6, 2)
+		_put(quad, striped, Vector3(0, 1, 2), Vector3(0, 180, 0))
+		_put(_box_mesh(Vector3(8, 4, 0.1)), _material(Color.WHITE, 0.02, 1.0), Vector3(0, 1, -2))
+		_look(Vector3(0, 1, 1.8), Vector3(0, 1, -2))
+		if not await _trace(30, {"layer_size": 32, "nearest": true, "sheets": 2}): return
+		var image := await _shot("native_%s" % native)
+		var stripes_seen := 0
+		for x in range(300, 660):
+			if (image.get_pixel(x, 270).get_luminance() > 0.65) != (image.get_pixel(x - 1, 270).get_luminance() > 0.65): stripes_seen += 1
+		sharp.append(stripes_seen)
+	_result("a texture can keep its own size", sharp[1] > 50 and sharp[0] < 10, "%d stripes of 60, %d resized" % [sharp[1], sharp[0]])
+
 func _check_orthographic() -> void:
 	await _clear(0.8, Color(0.3, 0.3, 0.3))
 	_put(_box_mesh(Vector3(6, 0.2, 6)), _material(Color(0.6, 0.6, 0.6)), Vector3(0, -0.1, 0))
@@ -327,7 +356,7 @@ vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state) { retu
 vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state) { return vec3(0.0); }
 float pt_hook_history(PtSurface s, float history) { return min(history, 4.0); }
 """
-	var setup := {"hooks": every, "user_vec4": 1, "user_textures": 1, "open_flags": 0, "composite_hooks": """
+	var setup := {"defines": "#define PT_SEPARATE_SURFACES 1", "hooks": every, "user_vec4": 1, "user_textures": 1, "open_flags": 0, "composite_hooks": """
 #define PT_HOOK_FOG
 vec3 pt_hook_fog(vec3 c, float distance) { return c; }
 #define PT_HOOK_COMPOSITE

@@ -44,6 +44,7 @@ does anything that cannot be traced.
 | Normal, roughness and metallic maps | The same, in what reflections show too |
 | A sky in the environment | What escaping rays and mirrors see |
 | The material meta `pt_glass` | Glass or water of that refractive index (1.5, 1.33); 0 is a flat pane. Its albedo colours what is behind it. Refraction switched on in a transparent material does the same |
+| The material meta `pt_native` | Its textures kept at their own size rather than resized to `layer_size`; the setup needs `sheets` |
 | An orthographic camera | Works as any other |
 
 ## A game with its own rules
@@ -68,6 +69,7 @@ The look is changed from outside, by the setup given to `Effect.new(setup)`:
 | `motion` | `false` to do without motion vectors |
 | `vertices`, `corners`, `objects`, `lights`, `layers`, `layer_size` | Budgets |
 | `glows` | `true` to light the scene from glowing surfaces (`frame.glows`). `pt_tracer.gd` asks for it itself |
+| `sheets`, `sheet_size` | Room for that many textures kept at their own size (sprite sheets) |
 | `nearest` | Nearest texels, for pixel art |
 
 A game defines a hook's macro, `PT_HOOK_` and its name, and its function:
@@ -104,6 +106,7 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `INDIRECT_CLAMP` | 1.5 | Brightest light one bounce path brings. Raising it keeps more light and more sparkles |
 | `MOVING_HISTORY` | 4.0 | Frames of light kept on something that moves |
 | `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
+| `PT_SEPARATE_SURFACES` | 0 | 1: light is never smoothed from one object to another, for flat cards that face alike |
 | `PT_REQUIRE_TAG` | 0 | 1: only pixels whose shader follows the contract are traced |
 
 The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
