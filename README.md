@@ -4,6 +4,9 @@ A hardware path tracer for Godot 4.7 games, shared as one addon. It runs on
 stock Godot (Forward+, Vulkan) and needs a GPU with hardware ray tracing;
 anywhere else a game keeps its ordinary lighting.
 
+Its checks pass on NVIDIA (RTX 3090 and 3090 Ti) and AMD (RX 7900 XTX) cards. It
+has not been tried on Intel.
+
 - [addons/godot_pathtracer](addons/godot_pathtracer) is the addon. Its
   [README](addons/godot_pathtracer/README.md) says how to use it.
 - [lab](lab) is the test scene and its checks. Games never need it.
