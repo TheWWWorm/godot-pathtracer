@@ -15,6 +15,7 @@ extends Node
 const Effect := preload("pt_effect.gd")
 const PtScene := preload("pt_scene.gd")
 const Contract := preload("pt_contract.gd")
+const Quality := preload("pt_quality.gd")
 ## Frames an object must hold still before it joins its branch's held list.
 const SETTLE := 30
 const SUN_RADIUS := 0.02
@@ -29,9 +30,11 @@ var history := 24
 var resolution_scale := 1
 var view_flags := 0
 var light_size := 0.1
-## Sky radiance for rays that escape (linear); null = the environment's ambient.
+## Sky radiance for rays that escape (linear); null = the environment's sky, or its ambient.
 var sky: Variant = null
 var reflections := 1.0
+## pt_quality.gd level; "" = the values above.
+var quality := ""
 
 var _root: Node3D
 var _camera: Camera3D
@@ -49,6 +52,7 @@ var _branches := {}   # branch id -> [branch id, version, instances]
 var _changed_branches := {}
 var _held_list := 0
 var _light_seen := []
+var _sky_image: Image
 
 func _init() -> void:
 	process_priority = 1000
@@ -101,6 +105,10 @@ func stop() -> void:
 func _exit_tree() -> void:
 	stop()
 
+## The sky changed: look at it again.
+func refresh_sky() -> void:
+	if is_tracing(): _sky_image = PtScene.sky_image(_environment)
+
 ## Drops the lighting gathered so far (after a cut, say).
 func reset_history() -> void:
 	if _effect != null: _effect.reset_history()
@@ -132,6 +140,7 @@ func _process(_delta: float) -> void:
 			failed.emit(reason)
 			return
 	if not _contract.applied:
+		if not sky is Color: _sky_image = PtScene.sky_image(_environment)
 		_contract.apply(_environment)
 		_contract.add_tree(_root)
 		_effect.reset_history()
@@ -187,7 +196,7 @@ func _add(node: Variant) -> void:
 		if dynamic: key += ":%d" % id
 		var made := _scene.surface(key, mi.mesh, i, PtScene.look_of(material), dynamic)
 		if made < 0: continue
-		surfaces.append([made, i])
+		surfaces.append([made, i, Effect.RAY_GLASS if Contract.is_glass(material) else Effect.RAY_GEOMETRY])
 		if not binds.is_empty() and not _scene.skin(made, mi.mesh, i, binds.size()): binds = []
 	if surfaces.is_empty(): return
 	_objects[id] = {"node": mi, "surfaces": surfaces, "branch": _branch(mi), "transform": Transform3D(), "still": 0, "held": false,
@@ -213,6 +222,7 @@ func _skipped(node: Node) -> bool:
 
 static func _traceable(material: BaseMaterial3D) -> bool:
 	if material == null or material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED: return false
+	if Contract.is_glass(material): return true
 	return material.transparency in [BaseMaterial3D.TRANSPARENCY_DISABLED, BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR]
 
 # -- per frame ------------------------------------------------------------------
@@ -237,7 +247,7 @@ func _snapshot() -> Array:
 			object.held = settled
 			_changed_branches[object.branch] = true
 		if visible and not settled:
-			for made: Array in object.surfaces: moving.append([made[0], transform, Effect.RAY_GEOMETRY])
+			for made: Array in object.surfaces: moving.append([made[0], transform, made[2]])
 	if not _changed_branches.is_empty(): _hold()
 	var frame := _frame()
 	return [_scene.take_ops(), moving, frame]
@@ -248,7 +258,7 @@ func _hold() -> void:
 	for branch: int in _changed_branches: entries[branch] = []
 	for object: Dictionary in _objects.values():
 		if not object.held or not entries.has(object.branch): continue
-		for made: Array in object.surfaces: entries[object.branch].append([made[0], object.transform, Effect.RAY_GEOMETRY])
+		for made: Array in object.surfaces: entries[object.branch].append([made[0], object.transform, made[2]])
 	for branch: int in entries:
 		if entries[branch].is_empty(): _branches.erase(branch)
 		else: _branches[branch] = [branch, _held_list, entries[branch]]
@@ -295,11 +305,13 @@ func _frame() -> Dictionary:
 		var shadowed := Contract.saved_shadow(l)
 		records.append_array(PackedFloat32Array(PtScene.light_record(l, l.light_color.srgb_to_linear() * l.light_energy,
 			maxf(l.light_size, light_size), 0.05 if shadowed else 0.5, l.light_specular)))
-	return {"statics": [], "static_version": 0, "groups": _branches.values(), "held_list": _held_list, "lights": records,
+	var values := {"statics": [], "static_version": 0, "groups": _branches.values(), "held_list": _held_list, "lights": records,
 		"sun_direction": Vector4(toward.x, toward.y, toward.z, tan(SUN_RADIUS)),
 		"sun_color": Vector4(sun.r, sun.g, sun.b, 1.0 if sun_on else 0.0),
 		"ambient": Vector4(ambient.r, ambient.g, ambient.b, 0.5), "fog": fog,
 		"tuning": Vector4(1.0, 0.0, 0.5, _sun.light_specular if sun_on else 0.0),
 		"sky_top": Vector4(ambient.r, ambient.g, ambient.b, reflections),
 		"sky_horizon": Vector4(ambient.r, ambient.g, ambient.b, 1.0),
-		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale}
+		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale, "sky_image": _sky_image}
+	if quality != "": values.merge(Quality.values(quality), true)
+	return values

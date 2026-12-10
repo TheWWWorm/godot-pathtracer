@@ -13,7 +13,14 @@ extends RefCounted
 ##   roughness, f0, metallic            finish of reflections and highlights
 ##   emission (linear Color), emission_energy, emission_texture
 ##   uv_scale, uv_offset (Vector2)      or world_uv (bool) with world_size, metres a repeat
+##   normal_texture, finish_texture     normal map; green roughness, blue metallic
+##   emission_multiply                  emission texture times colour, not plus
+##   glass                              refractive index (1.5 glass, 1.33 water, 0 a
+##                                      flat pane); tint is then the share of light
+##                                      left after a metre (a pane: after passing).
+##                                      Its instances take the mask Effect.RAY_GLASS
 ##   cull_back (default true)           as the raster draws it
+##   words                              two ints for the game's hooks (Slot.more.zw)
 ##   flags                              further Effect.SURFACE_* bits
 ##
 ## Origin: Demiurges' ELPathTracing, rewritten. Apache-2.0.
@@ -35,6 +42,7 @@ var _free_layers: Array[int] = []
 var _layers_warned := false
 var _arrays_cache := {}    # "mesh:surface" -> arrays
 static var _average_cache := {}
+static var _finish_cache := {}
 
 func _init(effect: Effect) -> void:
 	_effect = effect
@@ -212,7 +220,18 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 		"cull_back": material.cull_mode == BaseMaterial3D.CULL_BACK}
 	if material.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR: look["cutoff"] = material.alpha_scissor_threshold
 	if not material.texture_repeat: look["flags"] = Effect.SURFACE_CLAMP_UV
+	if material.normal_enabled: look["normal_texture"] = material.normal_texture
+	var finished := finish_texture(material)
+	if finished != null: look["finish_texture"] = finished
+	if material.has_meta("pt_glass"):
+		# The contract draws it opaque and black; its own colour and alpha are here.
+		var colour: Color = (material.get_meta("pt_glass_look", [material.albedo_color])[0] as Color).srgb_to_linear()
+		look["glass"] = float(material.get_meta("pt_glass"))
+		look["tint"] = Color.WHITE.lerp(colour, clampf(colour.a * 2.0, 0.0, 1.0))
+		look["texture"] = null
+		look.erase("cutoff")
 	if material.emission_enabled:
+		look["emission_multiply"] = material.emission_operator == BaseMaterial3D.EMISSION_OP_MULTIPLY
 		look["emission"] = material.emission.srgb_to_linear()
 		look["emission_energy"] = material.emission_energy_multiplier
 		look["emission_texture"] = material.emission_texture
@@ -221,6 +240,7 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 ## [64-byte record, texture layers it holds].
 func _material(look: Dictionary) -> Array:
 	var flags := int(look.get("flags", 0))
+	if look.get("emission_multiply", false): flags |= Effect.SURFACE_EMISSION_MULTIPLY
 	if look.get("cull_back", true): flags |= Effect.SURFACE_PRIMARY_CULL_BACK
 	var world_uv: bool = look.get("world_uv", false)
 	if world_uv: flags |= Effect.SURFACE_WORLD_UV
@@ -252,14 +272,72 @@ func _material(look: Dictionary) -> Array:
 	var scale: Vector2 = look.get("uv_scale", Vector2.ONE)
 	var offset: Vector2 = look.get("uv_offset", Vector2.ZERO)
 	var uv := Vector4(scale.x, scale.y, float(look.get("world_size", 1.0)), 0.0) if world_uv else Vector4(scale.x, scale.y, offset.x, offset.y)
-	return [record(albedo[0], emission_layer, flags, tint, cutoff, emission, energy, uv), held]
+	if look.has("glass"):
+		flags |= Effect.SURFACE_GLASS
+		cutoff = float(look.glass)
+		if cutoff <= 1.0: flags |= Effect.SURFACE_THIN
+	var more := PackedInt32Array([-1, -1, 0, 0])
+	for i in 2:
+		var map := _layer(look.get(["finish_texture", "normal_texture"][i]))
+		if map[0] < 0: continue
+		held.append(map[0])
+		more[i] = map[0]
+	var words: Array = look.get("words", [])
+	for i in mini(words.size(), 2): more[2 + i] = words[i]
+	return [record(albedo[0], emission_layer, flags, tint, cutoff, emission, energy, uv, more), held]
 
 ## A slot record as pt_shaders.gd reads it (struct Slot).
-static func record(layer: int, emission_layer: int, flags: int, tint: Color, cutoff: float, emission: Color, energy: float, uv: Vector4) -> PackedByteArray:
+static func record(layer: int, emission_layer: int, flags: int, tint: Color, cutoff: float, emission: Color, energy: float, uv: Vector4, more := PackedInt32Array([-1, -1, 0, 0])) -> PackedByteArray:
 	var bytes := PackedInt32Array([0, layer, flags, emission_layer]).to_byte_array()
 	bytes.append_array(PackedFloat32Array([tint.r, tint.g, tint.b, cutoff,
 		emission.r, emission.g, emission.b, energy, uv.x, uv.y, uv.z, uv.w]).to_byte_array())
+	bytes.append_array(more.to_byte_array())
 	return bytes
+
+## A material's roughness and metallic maps as one texture (green, blue); null
+## when it has neither.
+static func finish_texture(material: BaseMaterial3D) -> Texture2D:
+	if material is ORMMaterial3D: return (material as ORMMaterial3D).orm_texture
+	var rough := material.roughness_texture
+	var metal := material.metallic_texture
+	if rough == null and metal == null: return null
+	var key := [rough, metal, material.roughness_texture_channel, material.metallic_texture_channel]
+	if _finish_cache.has(key): return _finish_cache[key]
+	var one := _channel(rough, material.roughness_texture_channel, Vector2i.ZERO)
+	var size := one.get_size() if one != null else Vector2i.ZERO
+	var two := _channel(metal, material.metallic_texture_channel, size)
+	if one == null and two == null: return null
+	if size == Vector2i.ZERO: size = two.get_size()
+	var bytes := PackedByteArray()
+	bytes.resize(size.x * size.y * 3)
+	var a := one.get_data() if one != null else PackedByteArray()
+	var b := two.get_data() if two != null else PackedByteArray()
+	for i in size.x * size.y:
+		bytes[i * 3 + 1] = 255 if a.is_empty() else a[i]
+		bytes[i * 3 + 2] = 255 if b.is_empty() else b[i]
+	var result := ImageTexture.create_from_image(Image.create_from_data(size.x, size.y, false, Image.FORMAT_RGB8, bytes))
+	_finish_cache[key] = result
+	return result
+
+## One channel of a texture as an 8-bit image.
+static func _channel(texture: Texture2D, channel: int, size: Vector2i) -> Image:
+	if texture == null: return null
+	var image := _plain(texture)
+	if image == null: return null
+	if size == Vector2i.ZERO: size = Vector2i(mini(image.get_width(), 256), mini(image.get_height(), 256))
+	image.resize(size.x, size.y, Image.INTERPOLATE_BILINEAR)
+	var data := image.get_data()
+	var bytes := PackedByteArray()
+	bytes.resize(size.x * size.y)
+	for i in bytes.size():
+		bytes[i] = (data[i * 4] + data[i * 4 + 1] + data[i * 4 + 2]) / 3 if channel == BaseMaterial3D.TEXTURE_CHANNEL_GRAYSCALE else data[i * 4 + channel]
+	return Image.create_from_data(size.x, size.y, false, Image.FORMAT_R8, bytes)
+
+## An environment's sky all round, for the frame's "sky_image"; null when it
+## shows none. Slow (the GPU must finish it): call it when the sky changes.
+static func sky_image(environment: Environment, width := 256) -> Image:
+	if environment == null or environment.background_mode != Environment.BG_SKY or environment.sky == null: return null
+	return RenderingServer.environment_bake_panorama(environment.get_rid(), false, Vector2i(width, width / 2))
 
 # -- textures -------------------------------------------------------------------
 
