@@ -306,8 +306,10 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 		look["texture"] = null
 		look.erase("cutoff")
 	if material.has_meta("pt_native"): look["native"] = true
-	if material.emission_enabled:
-		look["emission_multiply"] = material.emission_operator == BaseMaterial3D.EMISSION_OP_MULTIPLY
+	# (Godot's missing emission texture is black: multiplied with it, nothing glows.)
+	var times := material.emission_operator == BaseMaterial3D.EMISSION_OP_MULTIPLY
+	if material.emission_enabled and not (times and material.emission_texture == null):
+		look["emission_multiply"] = times
 		look["emission"] = material.emission.srgb_to_linear()
 		look["emission_energy"] = material.emission_energy_multiplier
 		look["emission_texture"] = material.emission_texture
@@ -345,7 +347,12 @@ func _material(look: Dictionary) -> Array:
 			held.append(glow[0])
 			emission_layer = glow[0]
 		elif emission_texture != null:
-			emission += average(emission_texture)
+			var mean := average(emission_texture)
+			if flags & Effect.SURFACE_EMISSION_MULTIPLY:
+				emission = Color(emission.r * mean.r, emission.g * mean.g, emission.b * mean.b)
+				flags &= ~Effect.SURFACE_EMISSION_MULTIPLY
+			else:
+				emission += mean
 	var scale: Vector2 = look.get("uv_scale", Vector2.ONE)
 	var offset: Vector2 = look.get("uv_offset", Vector2.ZERO)
 	var uv := Vector4(scale.x, scale.y, float(look.get("world_size", 1.0)), 0.0) if world_uv else Vector4(scale.x, scale.y, offset.x, offset.y)

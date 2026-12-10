@@ -115,8 +115,8 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 
 ## Speed
 
-- Ask for one sample. A second can cost more than twice the first (neighbouring
-  pixels' rays fall out of step); a longer history and the smoothing do as well.
+- Ask for one sample. A second cost more than the first again in everything
+  measured; a longer history is the cheaper way to less noise.
 - Objects that hold still go in `frame.groups`, described again only when
   their group's version changes.
 - Ask for `dynamic` geometry only where it will be posed or skinned: its

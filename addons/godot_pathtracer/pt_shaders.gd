@@ -184,9 +184,8 @@ vec4 surface_albedo(Slot look, vec2 uv, float lod) {
 // (emission texture + emission colour) * energy.
 vec3 surface_emission(Slot look, vec2 uv, float lod) {
 	if ((look.geometry.z & SLOT_EMISSION) == 0u) return vec3(0.0);
-	bool times = (look.geometry.z & SLOT_EMISSION_MULTIPLY) != 0u;
-	vec3 tex = look.geometry.w == NO_TEXTURE ? vec3(times ? 1.0 : 0.0) : sample_layer(look.geometry.w, uv, lod, look.geometry.z).rgb;
-	if (times) return look.emission.rgb * tex * look.emission.w;
+	vec3 tex = look.geometry.w == NO_TEXTURE ? vec3(0.0) : sample_layer(look.geometry.w, uv, lod, look.geometry.z).rgb;
+	if ((look.geometry.z & SLOT_EMISSION_MULTIPLY) != 0u) return look.emission.rgb * tex * look.emission.w;
 	return (look.emission.rgb + tex) * look.emission.w;
 }
 """
