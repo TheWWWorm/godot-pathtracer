@@ -179,20 +179,31 @@ func _run_features() -> void:
 	await _measure_motion()
 	_finish()
 
-## The picture with the noise gone: many samples over a long history.
+## The picture with the noise gone: the mean of several of many samples. (One
+## long average drifts: the history's half floats lose its small steps.)
 func _converged(label: String) -> Image:
+	const PICTURES := 12
 	var kept := [_tracer.samples, _tracer.history, _tracer.resolution_scale]
 	_tracer.samples = 8
-	_tracer.history = 4000
+	_tracer.history = 24
 	_tracer.resolution_scale = 1
 	_tracer.reset_history()
-	await _traced(160)
-	var image := await _shot(label)
+	var sums := PackedInt32Array()
+	var image: Image = null
+	for picture in PICTURES:
+		await _traced(26)
+		image = await _shot(label)
+		var data := image.get_data()
+		sums.resize(data.size())
+		for i in data.size(): sums[i] += data[i]
+	var mean := PackedByteArray()
+	mean.resize(sums.size())
+	for i in sums.size(): mean[i] = roundi(float(sums[i]) / PICTURES)
 	_tracer.samples = kept[0]
 	_tracer.history = kept[1]
 	_tracer.resolution_scale = kept[2]
 	_tracer.reset_history()
-	return image
+	return Image.create_from_data(image.get_width(), image.get_height(), false, image.get_format(), mean)
 
 func _measure_still() -> void:
 	var goal := await _converged("goal_still")

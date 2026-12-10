@@ -38,8 +38,8 @@ layout(set = 0, binding = 0, std430) readonly buffer Frame {
 	vec4 sun_direction;     // towards the sun; w = tan of the sun's angular radius
 	vec4 sun_color;         // linear colour times energy; w = 1 while the sun shines
 	vec4 ambient;           // sky radiance (the raster's flat ambient, linear); w = residual share at the last bounce
-	uvec4 info;             // frame, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug, 16 motion vectors, 32 something is cut away)
-	uvec4 counts;           // lights, longest history, samples per pixel, diffuse bounces
+	uvec4 info;             // sample number, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug, 16 motion vectors, 32 something is cut away)
+	uvec4 counts;           // lights, longest history, (unused), diffuse bounces
 	vec4 fog;               // linear fog colour times energy; w = density (0 = no fog)
 	vec4 tuning;            // x = sky strength, y = extra offset for fallback pixels, z = light-view gain, w = the sun's light_specular
 	vec4 sky_top;           // sky seen by reflection rays (linear): zenith rgb, w = reflection strength (0 = no reflection rays)
@@ -120,6 +120,16 @@ const uint RAY_ALL = 47u;      // all that is solid: RAY_SUN and NO_SUN
 const uint NO_SLOT = 0xffffffffu;
 const uint NO_TEXTURE = 0xffffffffu;
 
+// What a ray carries: the hit stage's report. Kept small, as every ray pays for it.
+struct Report {
+	float distance;  // below 0 where it hit nothing
+	uint instance;
+	uint primitive;
+	vec2 bary;
+	uint basis[5];   // the instance's axes, as nine half floats (hit_basis)
+};
+
+// The last ray's hit.
 struct Payload {
 	vec3 normal;     // world space, facing the ray's origin
 	float distance;
@@ -127,11 +137,18 @@ struct Payload {
 	uint instance;
 	uint found;
 	bool shadow_ray;
-	vec2 bary;       // the hit stage's report, resolved by resolve_hit
+	vec2 bary;
 	uint primitive;
-	uint instance_id;
-	mat4x3 to_world;
+	uint basis[5];
 };
+
+// Which way the axes of what a ray hit point in the world. (Their lengths are
+// to scale with each other only.)
+mat3 hit_basis(Payload hit) {
+	vec2 a = unpackHalf2x16(hit.basis[0]), b = unpackHalf2x16(hit.basis[1]), c = unpackHalf2x16(hit.basis[2]);
+	vec2 d = unpackHalf2x16(hit.basis[3]), e = unpackHalf2x16(hit.basis[4]);
+	return mat3(vec3(a, b.x), vec3(b.y, c), vec3(d, e.x));
+}
 
 uint hash(uint x) {
 	x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
@@ -194,24 +211,29 @@ vec3 surface_emission(Slot look, vec2 uv, float lod) {
 
 ## Reports which triangle was hit and where (workaround 2).
 const CLOSEST_HIT := """
-layout(location = 0) rayPayloadInEXT Payload payload;
+layout(location = 0) rayPayloadInEXT Report report;
 hitAttributeEXT vec2 bary;
 
 void main() {
-	payload.distance = gl_HitTEXT;
-	payload.instance = uint(gl_InstanceCustomIndexEXT);
-	payload.found = 1u;
-	payload.bary = bary;
-	payload.primitive = uint(gl_PrimitiveID);
-	payload.instance_id = uint(gl_InstanceID);
-	payload.to_world = gl_ObjectToWorldEXT;
+	report.distance = gl_HitTEXT;
+	report.instance = uint(gl_InstanceCustomIndexEXT);
+	report.primitive = uint(gl_PrimitiveID);
+	report.bary = bary;
+	vec3 x = gl_ObjectToWorldEXT[0], y = gl_ObjectToWorldEXT[1], z = gl_ObjectToWorldEXT[2];
+	float scale = 1.0 / max(max(dot(abs(x), vec3(1.0)), dot(abs(y), vec3(1.0))), max(dot(abs(z), vec3(1.0)), 1e-20));
+	x *= scale; y *= scale; z *= scale;
+	report.basis[0] = packHalf2x16(x.xy);
+	report.basis[1] = packHalf2x16(vec2(x.z, y.x));
+	report.basis[2] = packHalf2x16(y.yz);
+	report.basis[3] = packHalf2x16(z.xy);
+	report.basis[4] = packHalf2x16(vec2(z.z, 0.0));
 }
 """
 
 const MISS := """
-layout(location = 0) rayPayloadInEXT Payload payload;
+layout(location = 0) rayPayloadInEXT Report report;
 void main() {
-	payload.found = 0u;
+	report.distance = -1.0;
 }
 """
 
@@ -295,7 +317,8 @@ void main() {
 
 ## The ray generation stage's functions: sampling, materials, lights, hits.
 const LIBRARY := """
-layout(location = 0) rayPayloadEXT Payload payload;
+layout(location = 0) rayPayloadEXT Report report;
+Payload payload;   // the last ray's hit
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
 layout(set = 1, binding = 1) uniform sampler2D normal_roughness;
 // Lighting images, one texel a cell (see pt_scale).
@@ -319,8 +342,8 @@ layout(set = 1, binding = 11, rgba16f) uniform writeonly image2D spec_out;
 // The raster's motion vectors: where the surface was last frame, less where it is (screen UV).
 layout(set = 1, binding = 13) uniform sampler2D motion;
 // The lighting's brightness squared, averaged over its history: with the average it gives the noise left.
-layout(set = 1, binding = 14, rg16f) uniform readonly image2D previous_moment;
-layout(set = 1, binding = 15, rg16f) uniform writeonly image2D moment_out;
+layout(set = 1, binding = 14, r16f) uniform readonly image2D previous_mark;
+layout(set = 1, binding = 15, r16f) uniform writeonly image2D mark_out;   // which object (PT_SEPARATE_SURFACES)
 
 #define BOUNCES int(frame.counts.w)
 #ifndef BOUNCE_REACH
@@ -346,11 +369,23 @@ layout(set = 1, binding = 15, rg16f) uniform writeonly image2D moment_out;
 #ifndef PT_MATCH_OPEN
 #define PT_MATCH_OPEN 0   // 1: the camera's rays ask pt_hook_open too (the raster cuts away the same)
 #endif
-#ifndef PT_ONE_SAMPLE
-#define PT_ONE_SAMPLE 0   // 1: never more than one sample a pixel and frame, which is about 15% faster than asking for one
-#endif
 #ifndef PT_MATTE
 #define PT_MATTE 0   // 1: nothing mirrors, shines or is glass, so the code for that is left out
+#endif
+#ifndef PT_FINISH_MAPS
+#define PT_FINISH_MAPS 1  // 0: no look has normal or roughness maps
+#endif
+#ifndef PT_GLASS
+#define PT_GLASS 1        // 0: nothing is glass
+#endif
+#ifndef PT_RECTS
+#define PT_RECTS 1        // 0: no light is a rectangle
+#endif
+#ifndef PT_WORLD_UV
+#define PT_WORLD_UV 1     // 0: no look has "world_uv"
+#endif
+#ifndef PT_SOFT_CARDS
+#define PT_SOFT_CARDS 1   // 0: no look is "soft"
 #endif
 #ifndef PT_SOLID_SHADOWS
 #define PT_SOLID_SHADOWS 0   // 1: what is cut away throws the shadow of the whole (faster where much is)
@@ -428,6 +463,7 @@ struct PtSurface {
 	float sheen_f0;
 	float streak;           // 0 round reflections .. 1 stretched along streak_axis (unit, in the surface)
 	vec3 streak_axis;
+	float through;          // the share of the sun it lets through from its far side (a leaf, a feather)
 	vec4 user;              // the game's, from pt_hook_surface to pt_hook_lighting
 };
 
@@ -461,6 +497,7 @@ struct PtLight {
 	vec3 sun;
 	vec3 lamps;
 	vec3 indirect;          // bounces and sky
+	vec3 mirrored;          // what pt_hook_mirror returned
 };
 
 // Hooks: a game replaces one by defining its macro and the function in its
@@ -469,6 +506,7 @@ struct PtLight {
 bool pt_hook_open(Slot look, vec3 p);
 void pt_hook_surface(inout PtSurface s);
 bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light);
+vec3 pt_hook_mirror(PtSurface s, vec3 origin, uint mask, inout uint state);
 void pt_hook_hit(inout PtHit h);
 vec3 pt_hook_sky(vec3 direction, bool mirrored);
 float pt_hook_cosine(float n_dot_l);
@@ -572,7 +610,7 @@ void triangle(inout Payload hit, out vec3 a, out vec3 b, out vec3 c) {
 vec3 world_normal(inout Payload hit, vec3 direction) {
 	vec3 a, b, c;
 	triangle(hit, a, b, c);
-	mat3 linear = mat3(hit.to_world);
+	mat3 linear = hit_basis(hit);
 	vec3 n = cross(linear * (b - a), linear * (c - a));
 	return length(n) > 0.0 ? normalize(n) : -direction;
 }
@@ -583,7 +621,7 @@ void resolve_coverage(inout Payload hit, vec3 origin, vec3 direction) {
 	uint slot = instance_slot(hit.instance);
 	uint flags = slots[slot].geometry.z;
 	if (hit.shadow_ray && (flags & (SLOT_ALPHA | SLOT_THIN)) == 0u) return;
-	if ((flags & SLOT_WORLD_UV) != 0u)
+	if (PT_WORLD_UV != 0 && (flags & SLOT_WORLD_UV) != 0u)
 		hit.uv = world_uv(slots[slot], origin + direction * hit.distance, world_normal(hit, direction));
 	else
 		hit.uv = surface_uv(slot, hit.primitive, hit.bary);
@@ -609,22 +647,28 @@ bool opened(vec3 origin, vec3 direction) {
 	Slot look = slots[instance_slot(payload.instance)];
 	// (the game first: it may count what the ray passes, such as leaves that let some light through)
 	return pt_hook_open(look, origin + direction * payload.distance)
-		|| ((look.geometry.z & SLOT_ALPHA) != 0u && surface_albedo(look, payload.uv, 0.0).a < look.tint.a) || soft_open(look, direction);
+		|| ((look.geometry.z & SLOT_ALPHA) != 0u && surface_albedo(look, payload.uv, 0.0).a < look.tint.a)
+		|| (PT_SOFT_CARDS != 0 && soft_open(look, direction));
 }
 
-// Vulkan leaves undefined what a ray with an infinite or missing part does, or
-// one that ends before it begins: some cards then hang.
-bool traceable(vec3 origin, vec3 direction) {
-	return dot(direction, direction) > 0.5 && dot(origin, origin) < 1e12;   // (false for what is not a number)
+// Traces one ray, and takes its report over into `payload`.
+void shoot(uint flags, uint mask, vec3 origin, float start, vec3 direction, float max_distance) {
+	report.distance = 1.0;   // (a hit, where the flags leave the hit stage out)
+	traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
+	payload.found = report.distance < 0.0 ? 0u : 1u;
+	payload.distance = report.distance;
+	payload.instance = report.instance;
+	payload.primitive = report.primitive;
+	payload.bary = report.bary;
+	payload.basis = report.basis;
 }
 
 Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint flags, bool shadow_ray) {
 	payload.shadow_ray = shadow_ray;
 	// Coverage is tested here: advance past each cut-away hit.
 	float start = 0.0;
-	if (!traceable(origin, direction)) start = max_distance;
 	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
-		traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
+		shoot(flags, mask, origin, start, direction, max_distance);
 		if (payload.found == 0u) return payload;
 		if (opened(origin, direction)) {
 			start = payload.distance + 0.0001;
@@ -643,10 +687,8 @@ bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	uint flags = solid ? gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT : gl_RayFlagsNoneEXT;
 	payload.shadow_ray = true;
 	float start = 0.0;
-	if (!traceable(origin, direction)) return true;
 	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
-		payload.found = 1u;
-		traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
+		shoot(flags, mask, origin, start, direction, max_distance);
 		if (payload.found == 0u) return false;
 		if (solid || !opened(origin, direction)) return true;
 		start = payload.distance + 0.0001;
@@ -662,11 +704,19 @@ uint pt_seed = 0u;
 uint pt_sample = 0u;
 
 float random(inout uint state) {
-	uint h = hash(pt_seed ^ ((state >> 1u) * 0x9e3779b9u));
-	uint turn = pt_sample ^ (h & 63u);
-	uint x = (state & 1u) == 0u ? h * 0x2c1b3c6du + turn * 3242174889u : hash(h + 7u) + turn * 2447445414u;
+	uint h = (pt_seed ^ ((state >> 1u) * 0x9e3779b9u)) * 0x846ca68bu;
+	h ^= h >> 15;
+	uint turn = pt_sample ^ (h >> 26);
+	uint x = (state & 1u) == 0u ? h * 0x2c1b3c6du + turn * 3242174889u : h * 0x7feb352du + turn * 2447445414u;
 	state++;
 	return float(x >> 8) / 16777216.0;
+}
+
+// Rounded to what the images' half floats hold, up or down by chance. They
+// round down themselves, which over a long history darkens the average.
+vec3 half_floats(vec3 x) {
+	vec3 unit = exp2(floor(log2(max(x, vec3(1e-5)))) - 10.0);
+	return floor(x / unit + float(hash(pt_seed + pt_sample * 0x9e3779b9u) >> 8) / 16777216.0) * unit;
 }
 
 void basis(vec3 n, out vec3 t, out vec3 b) {
@@ -697,7 +747,7 @@ float spot_cone(vec4 spot, vec4 extra, vec3 away) {
 
 // Rect lights (spot.w -3, from glowing facade cells): one-sided quads of radiance colour.rgb around
 // place.xyz, half-axes spot.xyz and extra.xyz, facing cross(spot.xyz, extra.xyz).
-bool is_rect(vec4 spot) { return spot.w < -2.5 && spot.w > -3.5; }
+bool is_rect(vec4 spot) { return PT_RECTS != 0 && spot.w < -2.5 && spot.w > -3.5; }
 
 // Glowing surfaces (spot.w -4): place is their middle and reach round it, colour their mean
 // radiance, spot.xyz their slot, triangles and area; extra.y is the record, past the
@@ -730,11 +780,15 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 		// Out of reach: most are, so read no more of it than that takes.
 		vec4 place = lights[i * 4u], colour = lights[i * 4u + 1u];
 		vec3 to = place.xyz - p;
-		float d = length(to);
-		if (d >= colour.w) continue;
-		vec4 spot = lights[i * 4u + 2u], extra = lights[i * 4u + 3u];
+		float d = dot(to, to);
+		if (d >= colour.w * colour.w) continue;
+		d = sqrt(d);
+		// Nor of one behind the surface.
 		vec3 l = to / max(d, 1e-4);
 		float facing = dot(n, l);
+		float turned = facing + place.w / max(d, place.w);
+		if (turned <= 0.0) continue;
+		vec4 spot = lights[i * 4u + 2u], extra = lights[i * 4u + 3u];
 		float bright;
 		if (is_glow(spot)) {
 			// About what it gives from its middle, spread over all sides.
@@ -749,7 +803,7 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 		} else {
 			bright = dot(colour.rgb, vec3(0.3, 0.6, 0.1)) * pt_hook_falloff(i, d) * spot_cone(spot, extra, -l);
 		}
-		float w = bright * max(facing + place.w / max(d, place.w), 0.0);
+		float w = bright * turned;
 		if (w <= 0.0) continue;
 		level += bright * max(facing, 0.0);
 		total += w;
@@ -869,10 +923,10 @@ vec3 undecoded(vec3 c) {
 }
 
 vec3 mapped_normal(inout Payload hit, Slot look) {
-	if (look.more.y == NO_TEXTURE) return hit.normal;
+	if (PT_FINISH_MAPS == 0 || look.more.y == NO_TEXTURE) return hit.normal;
 	vec3 a, b, c;
 	triangle(hit, a, b, c);
-	mat3 linear = mat3(hit.to_world);
+	mat3 linear = hit_basis(hit);
 	uint first = look.geometry.x + hit.primitive * 3u;
 	vec2 ua = corner_uvs[first], ub = corner_uvs[first + 1u] - ua, uc = corner_uvs[first + 2u] - ua;
 	vec3 ab = linear * (b - a), ac = linear * (c - a);
@@ -930,6 +984,12 @@ const int LIT_BY = 3;         // what lights the surface it found there
 // trace costs time even where it never runs. Proxies are left out: ellipsoids
 // would read as blobs in a mirror.
 vec3 follow(vec3 o, vec3 d, uint slot, vec3 p, vec3 n, float roughness, float f0, bool spheres, inout uint state) {
+#if PT_GLASS == 0
+	// (the loop below, where all it can do is mirror)
+	Payload hit = closest(o, d, 60.0, RAY_SHADELESS | RAY_MATCH | RAY_GLOW, gl_RayFlagsNoneEXT, false);
+	vec3 sum = spheres ? light_spheres(o, d, hit.found != 0u ? hit.distance : 60.0) : vec3(0.0);
+	return sum + (hit.found != 0u ? hit_light(hit, o, d, 0.6, true, state) : pt_hook_sky(d, true));
+#else
 	vec3 sum = vec3(0.0), weight = vec3(1.0);
 	int stage = MIRRORED;
 	bool mirror_next = false;
@@ -1011,6 +1071,7 @@ vec3 follow(vec3 o, vec3 d, uint slot, vec3 p, vec3 n, float roughness, float f0
 		d = mirror_d;
 	}
 	return sum;
+#endif
 }
 
 vec3 decode_normal(vec4 encoded) {
@@ -1025,7 +1086,7 @@ void untraced(ivec2 pixel, ivec2 cell, bool lit, float distance_to_eye) {
 	imageStore(light_out, cell, vec4(0.0));
 	imageStore(guide_out, cell, vec4(0.0));
 	imageStore(sun_out, cell, vec4(0.0));
-	imageStore(moment_out, cell, vec4(0.0));
+	if (PT_SEPARATE_SURFACES != 0) imageStore(mark_out, cell, vec4(0.0));
 }
 
 """
@@ -1047,6 +1108,11 @@ void pt_hook_surface(inout PtSurface s) {}
 bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light) { return false; }
 #endif
 // Changes what a bounce or a reflection landed on.
+// A shine of the game's own, which pt_hook_lighting gets as light.mirrored:
+// rays cost least here, before the rest of the light is gathered.
+#ifndef PT_HOOK_MIRROR
+vec3 pt_hook_mirror(PtSurface s, vec3 origin, uint mask, inout uint state) { return vec3(0.0); }
+#endif
 #ifndef PT_HOOK_HIT
 void pt_hook_hit(inout PtHit h) {}
 #endif
@@ -1124,6 +1190,13 @@ void main() {
 	// Materials under the raster contract write roughness 0: stored as 0 (static)
 	// or 1 (dynamic). Those pixels' raster colour is their albedo and emission.
 	bool tagged = min(raster_normal.a, 1.0 - raster_normal.a) < 0.06;
+	// Vulkan leaves undefined what a ray with an infinite or missing part does,
+	// and some cards hang: whatever the raster left here, rays begin sound.
+	if (!(dot(normal, normal) > 0.5)) normal = vec3(0.0, 1.0, 0.0);
+	if (!(dot(world, world) < 1e12)) {
+		untraced(pixel, cell, lit, 0.0);
+		return;
+	}
 	vec3 eye = frame.camera_position.xyz;
 	vec3 previous_eye = frame.previous_camera_position.xyz;
 	if (frame.inv_projection[2][3] == 0.0) {
@@ -1139,33 +1212,32 @@ void main() {
 	// around that depth (a wider second look catches small mismatches).
 	uint primary_mask = ((frame.info.w & 8u) != 0u ? RAY_ALL : RAY_MATCH) | RAY_GLASS | RAY_SHADELESS;
 	float tolerance = MATCH_NEAR(distance_to_eye);
-	Payload first;
-	for (int attempt = 0; attempt < 2; attempt++) {
-		float window = max(distance_to_eye - tolerance, 0.0);
-		first.found = 0u;
-		for (int i = 0; i < 8; i++) {
-			payload.shadow_ray = false;
-			traceRayEXT(scene, gl_RayFlagsCullBackFacingTrianglesEXT, primary_mask, 0, 0, 0,
-				eye, window, view_direction, distance_to_eye + tolerance, 0);
-			if (payload.found == 0u) {
-				// All cut away at this texel's detail: the raster's filtered
-				// coverage kept it, so the first candidate stands.
-				payload = first;
-				break;
-			}
+	float window = max(distance_to_eye - tolerance, 0.0);
+	bool wide = false, cut = false, settle = false;
+	payload.shadow_ray = false;
+	// (one loop and no copy of a hit: what is kept while a ray is on its way costs time)
+	for (int i = 0; i < 20; i++) {
+		shoot(gl_RayFlagsCullBackFacingTrianglesEXT, primary_mask, eye, window, view_direction, distance_to_eye + tolerance);
+		if (payload.found != 0u) {
 			resolve_coverage(payload, eye, view_direction);
-			if (first.found == 0u) first = payload;
+			if (settle) break;
 			Slot seen = slots[instance_slot(payload.instance)];
 			if (((seen.geometry.z & SLOT_ALPHA) == 0u || surface_albedo(seen, payload.uv, 0.0).a >= seen.tint.a)
 				&& (PT_MATCH_OPEN == 0 || !pt_hook_open(seen, eye + view_direction * payload.distance))) break;
+			cut = true;
 			window = payload.distance + 0.0001;
-			if (i == 7 || window >= distance_to_eye + tolerance) {
-				payload = first;
-				break;
-			}
+			if (i % 10 != 8 && window < distance_to_eye + tolerance) continue;
 		}
-		if (payload.found != 0u) break;
-		tolerance = MATCH_FAR(distance_to_eye);
+		if (cut && !settle) {
+			// All cut away at this texel's detail: the raster's filtered
+			// coverage kept it, so the first candidate stands.
+			settle = true;
+		} else {
+			if (wide) break;
+			wide = true;
+			tolerance = MATCH_FAR(distance_to_eye);
+		}
+		window = max(distance_to_eye - tolerance, 0.0);
 	}
 	if (payload.found != 0u) resolve_hit(payload, view_direction);
 	Payload primary = payload;
@@ -1209,6 +1281,7 @@ void main() {
 	surface.streak = 0.0;
 	surface.streak_axis = vec3(0.0);
 	surface.user = vec4(0.0);
+	surface.through = 0.0;
 	vec3 origin;
 	uint mask;
 	if (fallback) {
@@ -1232,7 +1305,7 @@ void main() {
 		surface.roughness = float(look.geometry.z >> 24u) / 255.0;
 		surface.f0 = float((look.geometry.z >> 12u) & 255u) / 255.0;
 		surface.metal = float((look.geometry.z >> 21u) & 7u) / 7.0;
-		if (look.more.x != NO_TEXTURE) {
+		if (PT_FINISH_MAPS != 0 && look.more.x != NO_TEXTURE) {
 			// The layers decode sRGB and these are no colours: encode them back.
 			vec2 finish = undecoded(sample_layer(look.more.x, primary.uv, 0.0, look.geometry.z).rgb).gb;
 			surface.roughness = clamp(surface.roughness * finish.x, 0.02, 1.0);
@@ -1263,15 +1336,15 @@ void main() {
 	float sheen_roughness = PT_MATTE != 0 ? 0.0 : surface.sheen_roughness;
 	float sheen_f0 = surface.sheen_f0;
 
-	PtLight gathered = PtLight(vec3(0.0), vec3(0.0), vec3(0.0));
+	PtLight gathered = PtLight(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
 	vec3 lighting = vec3(0.0);
 	vec3 specular = vec3(0.0);
 	vec3 reflected = vec3(0.0);
 	vec3 v = -view_direction;
 	// The raster colour is albedo (+ emission): metals tint their reflections with it.
-	vec3 albedo_seen = max(imageLoad(raster_color, pixel).rgb - surface.emission, vec3(0.0));
-	bool seen_through = PT_MATTE == 0 && !fallback && (slots[surface.slot].geometry.z & SLOT_GLASS) != 0u;
-	bool reflects = PT_MATTE == 0 && !fallback && !seen_through && roughness < REFLECT_ROUGHNESS && frame.sky_top.w > 0.0;
+	vec3 albedo_seen = PT_MATTE != 0 ? vec3(1.0) : max(imageLoad(raster_color, pixel).rgb - surface.emission, vec3(0.0));
+	bool seen_through = PT_MATTE == 0 && PT_GLASS != 0 && !fallback && (slots[surface.slot].geometry.z & SLOT_GLASS) != 0u;
+	bool reflects = PT_MATTE == 0 && REFLECT_ROUGHNESS > 0.0 && !fallback && !seen_through && roughness < REFLECT_ROUGHNESS && frame.sky_top.w > 0.0;
 	vec3 tf, bf;
 	basis(normal, tf, bf);
 	vec3 v_tangent = vec3(dot(v, tf), dot(v, bf), max(dot(v, normal), 1e-4));
@@ -1284,30 +1357,40 @@ void main() {
 	}
 	float sun_now = -1.0;
 	float effect_now = 0.0;
-	uint samples = PT_ONE_SAMPLE != 0 ? 1u : max(frame.counts.z, 1u);
+	// (rays cost least before the rest is gathered: see pt_hook_mirror)
+	pt_sample = frame.info.x;
+	state = 2048u;
+	vec3 haze = pt_hook_haze(eye, view_direction, surface.distance, state);
+	state = 0u;
 	vec3 sun = frame.sun_direction.xyz;
 	vec3 painted;
-	// Glass is black in the raster: all its light comes by its own rays.
-	if (seen_through) samples = 1u;
 	if (!seen_through && pt_hook_shade(surface, origin, mask, state, painted)) {
 		lighting = painted;
-		samples = 1u;
 		sun_now = pt_seen_sun;
 		effect_now = pt_seen_lamps;
-	} else for (uint s = 0u; s < samples; s++) {
-		// The same decision takes the same numbers every frame.
-		pt_sample = frame.info.x * samples + s;
+	} else do {
+		// (One sample: more come from more passes, see pt_effect.gd. A loop here kept far more
+		// through every ray, and one sample with it cost up to a third more than without.)
+		state = 1024u;   // (past the numbers of the path below)
+		if (!seen_through) gathered.mirrored += pt_hook_mirror(surface, origin, mask, state);
 		state = 0u;
 		// Sun: soft shadow through a cone of its angular size.
-		float n_dot_l = dot(normal, sun);
+		float n_dot_l = dot(normal, sun), share_of_sun = 1.0;
+		vec3 from = origin;
+		if (n_dot_l < 0.0 && surface.through > 0.0) {
+			// What lights a thin thing from its far side shows through.
+			n_dot_l = -n_dot_l;
+			share_of_sun = surface.through;
+			from = surface.position - surface.geometric_normal * RAY_OFFSET(distance_to_eye);
+		}
 		if (!seen_through && n_dot_l > 0.0 && frame.sun_color.w > 0.5) {
 			vec3 t, b;
 			basis(sun, t, b);
 			float r = sqrt(random(state)) * frame.sun_direction.w, phi = 6.2831853 * random(state);
 			vec3 towards = normalize(sun + (t * cos(phi) + b * sin(phi)) * r);
-			float seen = occluded(origin, towards, 200.0, mask & RAY_SUN) ? 0.0 : 1.0;
-			sun_now = max(sun_now, 0.0) + seen / float(samples);
-			gathered.sun += pt_hook_sun(n_dot_l, surface.slot) * seen;
+			float seen = occluded(from, towards, 200.0, mask & RAY_SUN) ? 0.0 : 1.0;
+			sun_now = seen;
+			gathered.sun += pt_hook_sun(n_dot_l, surface.slot) * seen * share_of_sun;
 			if (roughness > 0.0) specular += frame.sun_color.rgb * specular_ggx(normal, v, towards, max(sheen_roughness, SPHERE_ROUGHNESS), sheen_f0) * frame.tuning.w * seen;
 		}
 		float level;
@@ -1349,7 +1432,7 @@ void main() {
 				reflected += share * seen;
 			}
 		}
-		if (seen_through) break;
+		if (seen_through) break;   // (glass is black in the raster: all its light comes by its own rays)
 
 		// A cosine-weighted diffuse path. Each hit passes on its albedo's
 		// colour, adds its emission, the sun and a light reaching it; an
@@ -1408,17 +1491,14 @@ void main() {
 		float indirect_peak = dot(indirect, vec3(0.3, 0.6, 0.1));
 		if (indirect_peak > INDIRECT_CLAMP) indirect *= INDIRECT_CLAMP / indirect_peak;
 		gathered.indirect += pt_hook_indirect(indirect);
-	}
-	gathered.sun /= float(samples);
-	gathered.lamps /= float(samples);
-	gathered.indirect /= float(samples);
+	} while (false);
 	if (!seen_through) lighting += pt_hook_lighting(surface, gathered);
 	// A metal too rough for a reflection ray mirrors about what falls on it: that light, in its colour.
 	if (reflects) lighting *= mix(1.0, METAL_DIFFUSE, metal);
 	// Specular does not take the albedo: it has its own image, added after the relight.
-	vec3 spec_now = (specular * mix(vec3(1.0), albedo_seen, metal) + reflected * frame.sky_top.w) / float(samples);
+	vec3 spec_now = specular * mix(vec3(1.0), albedo_seen, metal) + reflected * frame.sky_top.w;
 	spec_now += pt_hook_shine(surface, origin, mask, state);
-	spec_now += pt_hook_haze(eye, view_direction, surface.distance, state);
+	spec_now += haze;
 
 	// One bad ray must not stay in the history for good.
 	if (any(isnan(lighting)) || any(isinf(lighting))) lighting = vec3(0.0);
@@ -1430,7 +1510,7 @@ void main() {
 	vec2 before = clip.xy / clip.w * 0.5 + 0.5;
 	// A surface that moved by itself, or bent, was where the raster's motion vector says.
 	bool moving = false;
-	if ((frame.info.w & 16u) != 0u) {
+	if (PT_MOTION != 0 && (frame.info.w & 16u) != 0u) {
 		vec2 moved = texelFetch(motion, pixel, 0).xy;
 		if (all(greaterThan(abs(moved + 1.0), vec2(1e-6)))) {
 			moving = length((uv + moved - before) * vec2(size)) > 0.5;
@@ -1438,7 +1518,6 @@ void main() {
 		}
 	}
 	float history = 0.0;
-	float moment = 0.0;
 	// Tells surfaces apart for the smoothing, see PT_SEPARATE_SURFACES.
 	float own_mark = fallback ? 0.0 : float((surface.slot * 37u + surface.instance_byte * 101u) % 1021u + 1u);
 	vec3 previous = vec3(0.0);
@@ -1454,17 +1533,18 @@ void main() {
 		for (int i = 0; i < 4; i++) {
 			ivec2 q = base + ivec2(i & 1, i >> 1);
 			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pt_trace_size()))) continue;
+			// (under a still camera, the pixel itself is all there is to read)
+			float w = ((i & 1) == 1 ? f.x : 1.0 - f.x) * ((i >> 1) == 1 ? f.y : 1.0 - f.y);
+			if (w < 0.01) continue;
 			vec4 guide = imageLoad(previous_guide, q);
 			if (guide.w == 0.0) continue;
 #if PT_SEPARATE_SURFACES
-			if (imageLoad(previous_moment, q).g != own_mark) continue;
+			if (imageLoad(previous_mark, q).r != own_mark) continue;
 #endif
 			if (abs(guide.w - expected) > 0.03 * expected + 0.05 || dot(guide.xyz, normal) < 0.85) continue;
-			float w = ((i & 1) == 1 ? f.x : 1.0 - f.x) * ((i >> 1) == 1 ? f.y : 1.0 - f.y);
 			sum += imageLoad(previous_light, q) * w;
 			sun_sum += imageLoad(previous_sun, q) * w;
 			if (SHINES != 0) spec_sum += imageLoad(previous_spec, q) * w;
-			moment += imageLoad(previous_moment, q).r * w;
 			total += w;
 		}
 		if (total > 0.05) {
@@ -1473,7 +1553,6 @@ void main() {
 			history = sum.a;
 			sun_sum /= total;
 			spec_sum /= total;
-			moment /= total;
 		}
 	}
 	// A shadow arrived or left: the old light no longer holds here.
@@ -1485,18 +1564,18 @@ void main() {
 	// A light moved on, flashed or went out (a muzzle flash, the flashlight).
 	float effect_before = sun_sum.b;
 	float effect_change = abs(effect_now - effect_before) / max(max(effect_now, effect_before), EFFECT_FLOOR);
-	if (sun_sum.a > 0.5 && effect_change > EFFECT_CHANGE) history = min(history, effect_change > 2.0 * EFFECT_CHANGE ? 1.0 : EFFECT_CHANGE_HISTORY);
+	if (history > 0.0 && effect_change > EFFECT_CHANGE) history = min(history, effect_change > 2.0 * EFFECT_CHANGE ? 1.0 : EFFECT_CHANGE_HISTORY);
+	float moment = sun_sum.a;   // of the light's brightness, squared: for the smoothing
+	vec4 sun_kept = vec4(0.0, 0.0, effect_now, 0.0);
 	if (sun_now >= 0.0) {
 		sun_frames = min(sun_frames + 1.0, SUN_HISTORY);
-		imageStore(sun_out, cell, vec4(mix(sun_seen_before, sun_now, 1.0 / sun_frames), sun_frames, effect_now, 1.0));
-	} else {
-		imageStore(sun_out, cell, vec4(0.0, 0.0, effect_now, 1.0));
+		sun_kept.rg = vec2(mix(sun_seen_before, sun_now, 1.0 / sun_frames), sun_frames);
 	}
 	// Reflections move with the view (parallax), so their history is short; it is cut with the light's.
 	// What is seen through glass moves otherwise than the glass does.
 	bool steady = seen_through && length((before - uv) * vec2(size)) < 0.25;
 	float spec_history = min(min(spec_sum.a, history) + 1.0, seen_through ? (steady ? SPEC_HISTORY : MIRROR_HISTORY) : (PT_MATTE == 0 && roughness < 0.1 ? MIRROR_HISTORY : (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY)));
-	imageStore(spec_out, cell, vec4(mix(spec_sum.rgb, spec_now, 1.0 / spec_history), spec_history));
+	imageStore(spec_out, cell, vec4(half_floats(mix(spec_sum.rgb, spec_now, 1.0 / spec_history)), spec_history));
 	// Skinned characters (fallback pixels) move under their light: a short history, so their lighting
 	// keeps up with them instead of trailing.
 	if (fallback && frame.limits.x > 0.0) history = min(history, frame.limits.x - 1.0);
@@ -1504,10 +1583,12 @@ void main() {
 	if (moving) history = min(history, MOVING_HISTORY - 1.0);
 	history = min(pt_hook_history(surface, history) + 1.0, float(frame.counts.y));
 	vec3 result = mix(previous, lighting, 1.0 / history);
-	imageStore(light_out, cell, vec4(result, history));
+	imageStore(light_out, cell, vec4(half_floats(result), history));
 	float bright = dot(lighting, vec3(0.299, 0.587, 0.114));
 	// (kept within what the image holds: an infinity would stay for good)
-	imageStore(moment_out, cell, vec4(mix(moment, min(bright * bright, 6e4), 1.0 / history), own_mark, 0.0, 0.0));
+	sun_kept.a = half_floats(vec3(mix(moment, min(bright * bright, 6e4), 1.0 / history))).x;
+	imageStore(sun_out, cell, sun_kept);
+	if (PT_SEPARATE_SURFACES != 0) imageStore(mark_out, cell, vec4(own_mark));
 	imageStore(guide_out, cell, vec4(normal, distance_to_eye));
 }
 """
@@ -1522,7 +1603,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0, rgba16f) uniform readonly image2D source;
 layout(set = 1, binding = 1, rgba16f) uniform readonly image2D guide;
 layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D target;
-layout(set = 1, binding = 3, rg16f) uniform readonly image2D moment;
+layout(set = 1, binding = 3, rgba16f) uniform readonly image2D sun;   // a: the brightness squared, averaged
+layout(set = 1, binding = 4, r16f) uniform readonly image2D mark;
 layout(push_constant, std430) uniform Push {
 	int step;
 	int first;
@@ -1542,40 +1624,44 @@ const vec3 LUMINANCE = vec3(0.299, 0.587, 0.114);
 
 // Whether two pixels show the same object.
 bool together(ivec2 a, ivec2 b) {
-	return PT_SEPARATE_SURFACES == 0 || imageLoad(moment, a).g == imageLoad(moment, b).g;
+	return PT_SEPARATE_SURFACES == 0 || imageLoad(mark, a).r == imageLoad(mark, b).r;
+}
+
+// How alike two normals are: their cosine, to the 32nd.
+float facing32(vec3 a, vec3 b) {
+	float facing = max(dot(a, b), 0.0);
+	facing *= facing; facing *= facing; facing *= facing; facing *= facing;
+	return facing * facing;
 }
 
 float alike(vec4 a, vec4 b, float reach) {
-	float facing = max(dot(a.xyz, b.xyz), 0.0);
-	facing *= facing; facing *= facing; facing *= facing; facing *= facing; facing *= facing;   // to the 32nd
-	return facing * exp(-abs(a.w - b.w) / (0.01 * b.w * reach + 0.02));
+	return facing32(a.xyz, b.xyz) * exp(-abs(a.w - b.w) / (0.01 * b.w * reach + 0.02));
 }
 
-// How much a pixel's brightness still wavers (variance of the average).
-float noise(ivec2 pixel, ivec2 size, vec4 g, vec4 center) {
-	float frames = max(center.a, 1.0);
+// How much a pixel's brightness still wavers (variance of the average), by its history.
+float noise(ivec2 pixel, vec4 center) {
 	float l = dot(center.rgb, LUMINANCE);
-	float m1 = l, m2 = imageLoad(moment, pixel).r, total = 1.0;
-	if (frames < 6.0) {
-		// Too few frames to tell: compare with the pixels around.
-		for (int y = -2; y <= 2; y++) {
-			for (int x = -2; x <= 2; x++) {
-				if (x == 0 && y == 0) continue;
-				ivec2 q = pixel + ivec2(x, y);
-				if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
-				vec4 gq = imageLoad(guide, q);
-				if (gq.w == 0.0 || !together(pixel, q)) continue;
-				float w = alike(gq, g, 2.0);
-				float lq = dot(imageLoad(source, q).rgb, LUMINANCE);
-				m1 += lq * w;
-				m2 += imageLoad(moment, q).r * w;
-				total += w;
-			}
+	return max(imageLoad(sun, pixel).a - l * l, 0.0) / max(center.a, 1.0);
+}
+
+// The same where the history is too short to tell: from the pixels around.
+float noise_around(ivec2 pixel, ivec2 size, vec4 g, vec4 center) {
+	float m1 = dot(center.rgb, LUMINANCE), m2 = imageLoad(sun, pixel).a, total = 1.0;
+	for (int y = -2; y <= 2; y++) {
+		for (int x = -2; x <= 2; x++) {
+			if (x == 0 && y == 0) continue;
+			ivec2 q = pixel + ivec2(x, y);
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+			vec4 gq = imageLoad(guide, q);
+			if (gq.w == 0.0 || !together(pixel, q)) continue;
+			float w = alike(gq, g, 2.0);
+			m1 += dot(imageLoad(source, q).rgb, LUMINANCE) * w;
+			m2 += imageLoad(sun, q).a * w;
+			total += w;
 		}
 	}
 	m1 /= total;
-	m2 /= total;
-	return max(m2 - m1 * m1, 0.0) / frames;
+	return max(m2 / total - m1 * m1, 0.0) / max(center.a, 1.0);
 }
 
 void main() {
@@ -1589,37 +1675,41 @@ void main() {
 		return;
 	}
 	float l = dot(center.rgb, LUMINANCE);
-	// The noise at a pixel is itself noisy: average it over its neighbours.
 	float wavering = 0.0, around = 0.0, own = 0.0;
-	for (int y = -1; y <= 1; y++) {
-		for (int x = -1; x <= 1; x++) {
-			ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
-			vec4 cq = imageLoad(source, q);
-			float seen = cq.a;   // what the pass before left, below 0 where there is nothing
-			if (push.first != 0) {
-				vec4 gq = imageLoad(guide, q);
-				seen = gq.w == 0.0 ? -1.0 : noise(q, size, gq, cq);
+	if (push.first != 0 && center.a < 6.0) {
+		own = noise_around(pixel, size, g, center);
+		wavering = own;
+	} else {
+		// The noise at a pixel is itself noisy: average it over its neighbours.
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
+				vec4 cq = imageLoad(source, q);
+				// What the pass before left, below 0 where there is nothing; first, none lie at no history.
+				float seen = push.first == 0 ? cq.a : (cq.a < 1.0 ? -1.0 : noise(q, cq));
+				if (seen < 0.0) continue;
+				if (x == 0 && y == 0) own = seen;
+				float w = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+				wavering += seen * w;
+				around += w;
 			}
-			if (seen < 0.0) continue;
-			if (x == 0 && y == 0) own = seen;
-			float w = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-			wavering += seen * w;
-			around += w;
 		}
+		wavering /= max(around, 1.0);
 	}
-	wavering /= max(around, 1.0);
 	float sigma = FILTER_STRENGTH * sqrt(wavering) + 0.01 * (l + 0.02);
+	float per_light = 1.0 / sigma, per_depth = 1.0 / (0.01 * g.w * float(push.step) + 0.02);
 	vec3 sum = vec3(0.0);
 	float total = 0.0, spread = 0.0;
+	// (a diamond of 13: the corners would carry a seventh of the weight for nearly half of the cost)
 	for (int y = -2; y <= 2; y++) {
-		for (int x = -2; x <= 2; x++) {
+		for (int x = abs(y) - 2; x <= 2 - abs(y); x++) {
 			ivec2 q = pixel + ivec2(x, y) * push.step;
 			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
 			vec4 gq = imageLoad(guide, q);
 			if (gq.w == 0.0 || !together(pixel, q)) continue;
 			vec4 c = imageLoad(source, q);
-			float w = KERNEL[abs(x)] * KERNEL[abs(y)] * alike(gq, g, float(push.step));
-			w *= exp(-abs(dot(c.rgb, LUMINANCE) - l) / sigma);
+			float w = KERNEL[abs(x)] * KERNEL[abs(y)] * facing32(gq.xyz, g.xyz)
+				* exp(-abs(gq.w - g.w) * per_depth - abs(dot(c.rgb, LUMINANCE) - l) * per_light);
 			sum += c.rgb * w;
 			spread += w * w * (push.first != 0 ? own : c.a);
 			total += w;
@@ -1766,8 +1856,8 @@ vec3 pt_hook_composite(PtPixel p) {
 ## size of frame.user[], "user_textures" how many textures the game brings.
 static func sources(setup: Dictionary) -> Dictionary:
 	var head := "#version 460\n"
-	var defines := "#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
-		int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
+	var defines := "#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_MOTION %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
+		int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), int(bool(setup.get("motion", true))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
 	var ray_head := head + "#extension GL_EXT_ray_tracing : require\n" + defines + FRAME + SCENE
 	var screen_head := head + defines + FRAME
 	return {"expand": head + defines + FRAME.replace("set = 0, binding = 0", "set = 1, binding = 0") + EXPAND.replace("//DEFORM", String(setup.get("deform", ""))),

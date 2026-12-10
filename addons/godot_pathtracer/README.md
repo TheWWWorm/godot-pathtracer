@@ -90,6 +90,7 @@ A game defines a hook's macro, `PT_HOOK_` and its name, and its function:
 | `FALLOFF` | `float pt_hook_falloff(uint light, float d)` | A lamp's brightness at a distance |
 | `LAMPS` | `vec3 pt_hook_lamps(vec3 received, float level)` | Grading of the lamps' light |
 | `INDIRECT` | `vec3 pt_hook_indirect(vec3 light)` | Grading of the bounce light |
+| `MIRROR` | `vec3 pt_hook_mirror(PtSurface s, vec3 origin, uint mask, inout uint state)` | A shine of the game's own, for `pt_hook_lighting` to find in `light.mirrored` |
 | `LIGHTING` | `vec3 pt_hook_lighting(PtSurface s, PtLight light)` | How sun, lamps and bounces add up |
 | `SHINE` | `vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state)` | Light on top, whatever the albedo (rim light) |
 | `HAZE` | `vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state)` | Light scattered along the view ray |
@@ -112,18 +113,29 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `MOVING_HISTORY` | 4.0 | Frames of light kept on something that moves |
 | `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
 | `PT_SEPARATE_SURFACES` | 0 | 1: light is never smoothed from one object to another, for flat cards that face alike |
-| `PT_ONE_SAMPLE` | 0 | 1: never more than one sample a pixel and frame. About 15% faster than merely asking for one |
-| `PT_MATTE` | 0 | 1: nothing mirrors, shines or is glass, so the code for that is left out: over a tenth of the tracing time in one game. `pt_hook_shine` and `pt_hook_haze` still work |
 | `PT_SOLID_SHADOWS` | 0 | 1: cutouts shade like solid surfaces. Faster where there are many |
 | `PT_MATCH_OPEN` | 0 | 1: what `pt_hook_open` opens is open to the camera too, where the raster cuts it away as well |
 | `PT_REQUIRE_TAG` | 0 | 1: only pixels whose shader follows the contract are traced |
+
+What a game does not use it can leave out of the shader, which makes every ray
+cheaper (by a sixth in one game):
+
+| Macro | Default | Meaning |
+| --- | --- | --- |
+| `PT_MATTE` | 0 | 1: nothing mirrors, shines or is glass, so the code for that is left out: over a tenth of the tracing time in one game. `pt_hook_shine` and `pt_hook_haze` still work |
+| `REFLECT_ROUGHNESS` | 0.42 | Surfaces rougher than this reflect nothing but highlights. 0: none reflect |
+| `PT_GLASS` | 1 | 0: nothing is glass |
+| `PT_FINISH_MAPS` | 1 | 0: no look has normal or roughness maps |
+| `PT_RECTS` | 1 | 0: no lamp is a rectangle |
+| `PT_WORLD_UV` | 1 | 0: no look has `world_uv` |
+| `PT_SOFT_CARDS` | 1 | 0: no look has the flag `SURFACE_THIN` (soft cards) |
 
 The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 
 ## Speed
 
-- Ask for one sample. A second cost more than the first again in everything
-  measured; a longer history is the cheaper way to less noise.
+- Ask for one sample. Each costs as much as the first, and a longer history is
+  the cheaper way to less noise.
 - Objects that hold still go in `frame.groups`, described again only when
   their group's version changes.
 - Ask for `dynamic` geometry only where it will be posed or skinned: its
@@ -136,8 +148,11 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
   and put the others off, a few a frame; `pt_tracer.gd` does.
 - Glowing lamps cost a shadow ray wherever they reach. A scene full of them
   wants a low `glow_limit`.
-- In code every pixel runs, a trace call in each of several branches costs
-  more than one after them all: choose the ray first, then trace it once.
+- A ray costs by what the shader keeps while it is on its way. A hook that
+  traces does so most cheaply in `pt_hook_mirror`, before the rest of the light
+  is gathered; a hook's global variables are kept through every ray, so have few.
+  Sun through a leaf needs no ray of the game's: set `s.through` in
+  `pt_hook_surface`.
 - `pt_overlay.gd` shows each pass's time; so do the `PT ...` GPU timestamps.
 
 ## Godot 4.7 to 4.7.2

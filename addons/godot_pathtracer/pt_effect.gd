@@ -53,7 +53,7 @@ const Ranges := preload("pt_ranges.gd")
 const SLOT_BYTES := 80
 const LIGHT_FLOATS := 16
 const MAX_GROUPS := 65535
-const CELL_IMAGES: Array[String] = ["light0", "light1", "guide0", "guide1", "filter0", "filter1", "sun0", "sun1", "specular0", "specular1", "moment0", "moment1"]
+const CELL_IMAGES: Array[String] = ["light0", "light1", "guide0", "guide1", "filter0", "filter1", "sun0", "sun1", "specular0", "specular1", "mark0", "mark1"]
 const PIXEL_IMAGES: Array[String] = ["primary", "surface"]
 const DOUBLE_SIDED := RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT
 ## Callbacks between geometry rebuilds that pack a fragmented budget.
@@ -176,6 +176,7 @@ var _size := Vector2i.ZERO
 var _scale := 1
 var _parity := 0
 var _frame_number := 0
+var _frame_data := PackedByteArray()
 var _previous_view_projection := Projection.IDENTITY
 var _previous_camera := Vector3.ZERO
 var _vertex_ranges: Ranges
@@ -550,7 +551,7 @@ func _resize(size: Vector2i, scale: int) -> bool:
 	format.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
 	for image_name: String in CELL_IMAGES + PIXEL_IMAGES:
 		var cells := (size + Vector2i(scale - 1, scale - 1)) / scale if image_name in CELL_IMAGES else size
-		format.format = RenderingDevice.DATA_FORMAT_R16G16_SFLOAT if image_name.begins_with("moment") else RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+		format.format = RenderingDevice.DATA_FORMAT_R16_SFLOAT if image_name.begins_with("mark") else RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
 		format.width = cells.x
 		format.height = cells.y
 		var image := _rd.texture_create(format, RDTextureView.new())
@@ -970,7 +971,9 @@ func _describe(entries: Array, pool: Array = []) -> Array[RDAccelerationStructur
 ## The frame block, in pt_shaders.gd FRAME's order. The frame's keys:
 ##   sun_direction, sun_color, ambient    required, as the block documents them
 ##   lights          PackedFloat32Array, 16 a light (pt_scene.gd light records)
-##   history, samples, bounces
+##   history         the most frames of light a pixel keeps
+##   samples         passes a frame (default 1): each costs as much as the first
+##   bounces
 ##   fog, tuning, sky_top, sky_horizon, limits, view_flags, user   optional
 ##   sky_image       Image of the sky all round (pt_scene.gd sky_image), linear;
 ##                   a new Image object is uploaded, the same one is not
@@ -1019,7 +1022,10 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	light_count = mini(light_count, light_limit)
 	if not lights.is_empty():
 		_rd.buffer_update(_light_buffer, 0, mini(lights.size(), light_limit * LIGHT_FLOATS) * 4, lights.to_byte_array())
-	for value: int in [_frame_number, size.x, size.y, flags, light_count, int(frame.history), int(frame.samples), int(frame.bounces)]:
+	var samples := maxi(int(frame.get("samples", 1)), 1)
+	# (the images' half floats lose the small steps of a very long average)
+	var history := maxi(int(frame.history), mini(int(frame.history) * samples, 256))
+	for value: int in [_frame_number * samples, size.x, size.y, flags, light_count, history, samples, int(frame.bounces)]:
 		data.encode_u32(at, value)
 		at += 4
 	at = _put4(data, at, frame.get("fog", Vector4.ZERO))
@@ -1035,9 +1041,20 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	for i in _user_vec4: at = _put4(data, at, user[i] if i < user.size() else Vector4.ZERO)
 	assert(at == _frame_bytes)
 	_rd.buffer_update(_frame_buffer, 0, _frame_bytes, data)
+	_frame_data = data
 	_previous_view_projection = view_projection
 	_previous_camera = camera.origin
 	_frame_number += 1
+
+## The same frame's next sample: new numbers, over what the one before it left.
+func _next_sample() -> void:
+	var at := 128
+	for column: Vector4 in [_previous_view_projection.x, _previous_view_projection.y, _previous_view_projection.z, _previous_view_projection.w]:
+		at = _put4(_frame_data, at, column)
+	_put4(_frame_data, 208, Vector4(_previous_camera.x, _previous_camera.y, _previous_camera.z, 1.0))
+	_frame_data.encode_u32(272, _frame_data.decode_u32(272) + 1)
+	_frame_data.encode_u32(284, _frame_data.decode_u32(284) & ~(1 | 16))
+	_rd.buffer_update(_frame_buffer, 0, _frame_bytes, _frame_data)
 
 func _update_sky(image: Image) -> void:
 	if image == _sky_image: return
@@ -1091,26 +1108,29 @@ func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictio
 			textures.add_id(rid if rid.is_valid() else _black)
 		common.append(textures)
 
-	var previous := _parity
-	var current := 1 - _parity
-	_parity = current
-	var was := str(previous)
-	var now := str(current)
 	var depth := _sampled(0, buffers.get_depth_layer(0), _nearest)
 	var normal := _sampled(1, buffers.get_texture("forward_clustered", "normal_roughness"), _nearest)
 	var color := buffers.get_color_layer(0)
-	var trace_set: Array[RDUniform] = [depth, normal, _image(2, _images["light" + was]), _image(3, _images["guide" + was]),
-		_image(4, _images["light" + now]), _image(5, _images["guide" + now]), _image(6, _images.primary),
-		_image(7, _images["sun" + was]), _image(8, _images["sun" + now]), _image(9, color),
-		_image(10, _images["specular" + was]), _image(11, _images["specular" + now]), _image(12, _images.surface),
-		_sampled(13, buffers.get_velocity_layer(0) if moves else buffers.get_depth_layer(0), _nearest),
-		_image(14, _images["moment" + was]), _image(15, _images["moment" + now])]
-	var rays := _rd.raytracing_list_begin()
-	_rd.raytracing_list_bind_raytracing_pipeline(rays, _trace_pipeline)
-	_rd.raytracing_list_bind_uniform_set(rays, UniformSetCacheRD.get_cache(_trace_shader, 0, common), 0)
-	_rd.raytracing_list_bind_uniform_set(rays, UniformSetCacheRD.get_cache(_trace_shader, 1, trace_set), 1)
-	_rd.raytracing_list_trace_rays(rays, 0, _sbt, size.x, size.y, 1)
-	_rd.raytracing_list_end()
+	var now := ""
+	for sample in maxi(int(frame.get("samples", 1)), 1):
+		if sample > 0: _next_sample()
+		var previous := _parity
+		var current := 1 - _parity
+		_parity = current
+		var was := str(previous)
+		now = str(current)
+		var trace_set: Array[RDUniform] = [depth, normal, _image(2, _images["light" + was]), _image(3, _images["guide" + was]),
+			_image(4, _images["light" + now]), _image(5, _images["guide" + now]), _image(6, _images.primary),
+			_image(7, _images["sun" + was]), _image(8, _images["sun" + now]), _image(9, color),
+			_image(10, _images["specular" + was]), _image(11, _images["specular" + now]), _image(12, _images.surface),
+			_sampled(13, buffers.get_velocity_layer(0) if moves else buffers.get_depth_layer(0), _nearest),
+			_image(14, _images["mark" + was]), _image(15, _images["mark" + now])]
+		var rays := _rd.raytracing_list_begin()
+		_rd.raytracing_list_bind_raytracing_pipeline(rays, _trace_pipeline)
+		_rd.raytracing_list_bind_uniform_set(rays, UniformSetCacheRD.get_cache(_trace_shader, 0, common), 0)
+		_rd.raytracing_list_bind_uniform_set(rays, UniformSetCacheRD.get_cache(_trace_shader, 1, trace_set), 1)
+		_rd.raytracing_list_trace_rays(rays, 0, _sbt, size.x, size.y, 1)
+		_rd.raytracing_list_end()
 	_rd.capture_timestamp("PT traced")
 
 	if _denoiser != null and _denoiser.denoise(self, buffers, scene, size): return
@@ -1119,10 +1139,11 @@ func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictio
 	var light: RID = _images["light" + now]
 	for pass_index in int(frame.get("filter_passes", 4)):
 		var target: RID = _images["filter" + str(pass_index % 2)]
-		var filter_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, target), _image(3, _images["moment" + now])]
+		var filter_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, target), _image(3, _images["sun" + now]), _image(4, _images["mark" + now])]
 		_compute(_filter_pipeline, UniformSetCacheRD.get_cache(_filter_shader, 0, frame_only), UniformSetCacheRD.get_cache(_filter_shader, 1, filter_set), cells,
 			[1 << pass_index, 1 if pass_index == 0 else 0, 0, 0])
 		light = target
+	_rd.capture_timestamp("PT smoothed")
 	var composite_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, _images.surface), _image(3, color), _image(4, _images.primary), _image(5, _images["specular" + now])]
 	_compute(_composite_pipeline, UniformSetCacheRD.get_cache(_composite_shader, 0, frame_only), UniformSetCacheRD.get_cache(_composite_shader, 1, composite_set), size)
 
@@ -1138,7 +1159,7 @@ func _compute(pipeline: RID, set0: RID, set1: RID, size: Vector2i, push := []) -
 	_rd.compute_list_end()
 
 ## For a denoiser of the game's: the images by name ("light", "guide", "sun",
-## "specular", "moment" of this frame; "primary", "surface").
+## "specular" of this frame; "primary", "surface").
 func image(image_name: String) -> RID:
 	return _images.get(image_name, _images.get(image_name + str(_parity), RID()))
 
