@@ -447,6 +447,12 @@ struct PtHit {
 // means a corner, as ambient occlusion has it.
 float pt_first_bounce = -1.0;
 
+// For pt_hook_shade to set: how much of the sun reaches the surface (below 0:
+// it faces away) and how bright the lamps are there. Where these change, the
+// light kept from earlier frames is given up, as on any other surface.
+float pt_seen_sun = -1.0;
+float pt_seen_lamps = 0.0;
+
 // The light a surface receives, by where it came from.
 struct PtLight {
 	vec3 sun;
@@ -598,8 +604,9 @@ bool soft_open(Slot look, vec3 direction) {
 bool opened(vec3 origin, vec3 direction) {
 	resolve_coverage(payload, origin, direction);
 	Slot look = slots[instance_slot(payload.instance)];
-	return ((look.geometry.z & SLOT_ALPHA) != 0u && surface_albedo(look, payload.uv, 0.0).a < look.tint.a)
-		|| soft_open(look, direction) || pt_hook_open(look, origin + direction * payload.distance);
+	// (the game first: it may count what the ray passes, such as leaves that let some light through)
+	return pt_hook_open(look, origin + direction * payload.distance)
+		|| ((look.geometry.z & SLOT_ALPHA) != 0u && surface_albedo(look, payload.uv, 0.0).a < look.tint.a) || soft_open(look, direction);
 }
 
 // Vulkan leaves undefined what a ray with an infinite or missing part does, or
@@ -1276,6 +1283,8 @@ void main() {
 	if (!seen_through && pt_hook_shade(surface, origin, mask, state, painted)) {
 		lighting = painted;
 		samples = 1u;
+		sun_now = pt_seen_sun;
+		effect_now = pt_seen_lamps;
 	} else for (uint s = 0u; s < samples; s++) {
 		// The same decision takes the same numbers every frame.
 		pt_sample = frame.info.x * samples + s;

@@ -80,9 +80,9 @@ A game defines a hook's macro, `PT_HOOK_` and its name, and its function:
 
 | Macro | Function | What it decides |
 | --- | --- | --- |
-| `OPEN` | `bool pt_hook_open(Slot look, vec3 p)` | Whether a ray that hit `p` goes on through |
+| `OPEN` | `bool pt_hook_open(Slot look, vec3 p)` | Whether a ray that hit `p` goes on through, asked before its cutout is tested |
 | `SURFACE` | `void pt_hook_surface(inout PtSurface s)` | A visible surface's finish, before it is lit |
-| `SHADE` | `bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light)` | The whole light of a surface; true when it did |
+| `SHADE` | `bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light)` | The whole light of a surface; true when it did. It may set `pt_seen_sun` and `pt_seen_lamps`, so that old light goes when a shadow or lamp passes |
 | `HIT` | `void pt_hook_hit(inout PtHit h)` | The colours of what a bounce or reflection lands on |
 | `SKY` | `vec3 pt_hook_sky(vec3 direction, bool mirrored)` | What a ray that escapes sees |
 | `COSINE` | `float pt_hook_cosine(float n_dot_l)` | How light falls off with its angle (toon shading) |
