@@ -85,7 +85,7 @@ const uint SLOT_EMISSION_MULTIPLY = 2u;   // emission texture times colour, rath
 // Glass: a pane, which does not bend what is behind it. Anything else: a soft
 // card, which rays pass by chance as its tint's alpha says.
 const uint SLOT_THIN = 4u;
-const uint SLOT_GLASS = 16u;              // seen through: reflects and refracts, see glass()
+const uint SLOT_GLASS = 16u;              // seen through: reflects and refracts, see follow()
 const uint SLOT_EMISSION = 8u;
 const uint SLOT_CLAMP_UV = 32u;
 const uint SLOT_WORLD_UV = 64u;
@@ -646,9 +646,9 @@ float spot_cone(vec4 spot, vec4 extra, vec3 away) {
 bool is_rect(vec4 spot) { return spot.w < -2.5 && spot.w > -3.5; }
 
 // Glowing surfaces (spot.w -4): place is their middle and reach round it, colour their mean
-// radiance, spot.xyz their slot, triangles and area, and the next record holds their transform
-// (spot.w of it -5: no light of its own).
-bool is_glow(vec4 spot) { return spot.w < -3.5 && spot.w > -4.5; }
+// radiance, spot.xyz their slot, triangles and area; extra.y is the record, past the
+// lights' count, that holds their transform.
+bool is_glow(vec4 spot) { return PT_GLOWS != 0 && spot.w < -3.5; }
 
 float reach_window(float d, float reach) {
 	float x = d / max(reach, 1e-4);
@@ -673,19 +673,18 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 	uint chosen = 0u;
 	float pick = random(state);
 	for (uint i = 0u; i < count; i++) {
-		vec4 spot = lights[i * 4u + 2u];
-		if (spot.w < -4.5) continue;
+		// Out of reach: most are, so read no more of it than that takes.
 		vec4 place = lights[i * 4u], colour = lights[i * 4u + 1u];
 		vec3 to = place.xyz - p;
 		float d = length(to);
-		if (d >= colour.w + (is_glow(spot) ? place.w : 0.0)) continue;
-		vec4 extra = lights[i * 4u + 3u];
+		if (d >= colour.w) continue;
+		vec4 spot = lights[i * 4u + 2u], extra = lights[i * 4u + 3u];
 		vec3 l = to / max(d, 1e-4);
 		float facing = dot(n, l);
 		float bright;
 		if (is_glow(spot)) {
 			// About what it gives from its middle, spread over all sides.
-			bright = dot(colour.rgb, vec3(0.3, 0.6, 0.1)) * spot.z * 0.5 * reach_window(d, colour.w + place.w)
+			bright = dot(colour.rgb, vec3(0.3, 0.6, 0.1)) * spot.z * 0.5 * reach_window(d, colour.w)
 				/ (3.14159265 * (d * d + place.w * place.w * 0.25));
 		} else if (is_rect(spot)) {
 			vec3 qn = normalize(cross(spot.xyz, extra.xyz));
@@ -728,8 +727,8 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 		uint c = first + k * 3u;
 		vec3 pa = corner(c), ab = corner(c + 1u) - pa, ac = corner(c + 2u) - pa;
 		float local_area = length(cross(ab, ac));
-		vec4 row0 = lights[chosen * 4u + 4u], row1 = lights[chosen * 4u + 5u];
-		vec4 row2 = vec4(lights[chosen * 4u + 6u].xyz, lights[chosen * 4u + 7u].x);
+		uint at = uint(extra.y) * 4u;
+		vec4 row0 = lights[at], row1 = lights[at + 1u], row2 = lights[at + 2u];
 		mat3 turned = transpose(mat3(row0.xyz, row1.xyz, row2.xyz));
 		vec3 facing = cross(turned * ab, turned * ac);
 		float world_area = length(facing);
@@ -748,7 +747,7 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 		// spot.z is its area in world metres for its transform's mean scale; the
 		// triangle's own area over its share of the pick is exact for any.
 		float area = extra.x * world_area / local_area;
-		received = radiance * area * out_cos * reach_window(d, colour.w + place.w) / (3.14159265 * max(d * d, 0.01));
+		received = radiance * area * out_cos * reach_window(d, colour.w) / (3.14159265 * max(d * d, 0.01));
 	} else if (is_rect(spot)) {
 		vec3 target = place.xyz + spot.xyz * (random(state) * 2.0 - 1.0) + extra.xyz * (random(state) * 2.0 - 1.0);
 		vec3 to = target - p;
@@ -857,70 +856,102 @@ vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, inout uint state) 
 	return h.emission + h.albedo * incoming;
 }
 
-// The same, what is around lighting it too.
-vec3 hit_light_lit(inout Payload hit, vec3 o, vec3 d, inout uint state) {
-	Slot look = slots[instance_slot(hit.instance)];
-	vec3 albedo = look.tint.rgb * surface_albedo(look, hit.uv, 1.0).rgb;
-	vec3 q = o + d * hit.distance + hit.normal * 0.03, n = hit.normal;
-	vec3 light = hit_light(hit, o, d, 0.0, state);
-	vec3 t, b;
-	basis(n, t, b);
-	float r = sqrt(random(state)), phi = 6.2831853 * random(state);
-	vec3 away = normalize(t * r * cos(phi) + b * r * sin(phi) + n * sqrt(max(0.0, 1.0 - r * r)));
-	Payload next = closest(q, away, BOUNCE_REACH, RAY_ALL, gl_RayFlagsNoneEXT, false);
-	if (next.found == 0u) return light + albedo * pt_hook_sky(away, false);
-	vec3 brought = hit_light(next, q, away, frame.ambient.w, state);
-	float peak = dot(brought, vec3(0.3, 0.6, 0.1));
-	if (peak > INDIRECT_CLAMP) brought *= INDIRECT_CLAMP / peak;
-	return light + albedo * brought;
-}
+// Where a sharp ray is on its way (follow()).
+const int MIRRORED = 0;       // off a surface
+const int INSIDE = 1;         // within glass
+const int BEHIND = 2;         // out of it on the other side
+const int LIT_BY = 3;         // what lights the surface it found there
 
-// What a reflection ray brings back: lamps it passes, then the light of the surface it hits; the sky
-// if it escapes. Characters' proxies are left out: ellipsoids would read as blobs in a mirror.
-vec3 reflection(vec3 o, vec3 d, inout uint state, bool spheres, float open) {
-	Payload hit = closest(o, d, 60.0, RAY_MATCH | RAY_GLOW, gl_RayFlagsNoneEXT, false);
-	vec3 sum = spheres ? light_spheres(o, d, hit.found != 0u ? hit.distance : 60.0) : vec3(0.0);
-	if (hit.found == 0u) return sum + pt_hook_sky(d, true);
-	return sum + hit_light(hit, o, d, open, state);
-}
-
-// The same, with the light its surroundings cast on it: what stands behind
-// glass has to look as it does beside it. One ray more.
-vec3 reflection_lit(vec3 o, vec3 d, inout uint state) {
-	Payload hit = closest(o, d, 60.0, RAY_MATCH | RAY_GLOW, gl_RayFlagsNoneEXT, false);
-	vec3 sum = light_spheres(o, d, hit.found != 0u ? hit.distance : 60.0);
-	if (hit.found == 0u) return sum + pt_hook_sky(d, true);
-	return sum + hit_light_lit(hit, o, d, state);
-}
-
-// Glass or water seen at p (normal towards the viewer): what it mirrors, and
-// what is behind it, bent and coloured. The slot's tint is the share of light
-// left after a metre of it or, for a pane, after passing it.
-vec3 glass(vec3 p, vec3 direction, vec3 n, Slot look, float roughness, float f0, inout uint state) {
-	if (roughness > 0.05) {
-		vec3 t, b;
-		basis(n, t, b);
-		vec3 v = -direction;
-		vec3 hn = ggx_vndf(vec3(dot(v, t), dot(v, b), max(dot(v, n), 1e-4)), roughness * roughness, random(state), random(state));
-		n = normalize(t * hn.x + b * hn.y + n * hn.z);
+// What a sharp ray from o along d brings back: lamps it passes, then the light
+// of the surface it hits, or the sky. For a visible surface of glass or water
+// (slot; p and n its place and its normal towards the viewer, d the view ray)
+// it is both what that mirrors and what is behind it, bent and coloured; the
+// slot's tint is the share of light left after a metre of it or, for a pane,
+// after passing it. What stands behind has to look as it does beside the
+// glass, so one more ray finds what lights it.
+// One loop, so that all of it shares the same few trace calls: code that can
+// trace costs time even where it never runs. Proxies are left out: ellipsoids
+// would read as blobs in a mirror.
+vec3 follow(vec3 o, vec3 d, uint slot, vec3 p, vec3 n, float roughness, float f0, bool spheres, inout uint state) {
+	vec3 sum = vec3(0.0), weight = vec3(1.0);
+	int stage = MIRRORED;
+	bool mirror_next = false;
+	vec3 mirror_d = d, mirror_weight = vec3(0.0), tint = vec3(1.0);
+	float index = 1.0;
+	if (slot != NO_SLOT) {
+		Slot look = slots[slot];
+		if (roughness > 0.05) {
+			vec3 t, b;
+			basis(n, t, b);
+			vec3 v = -d;
+			vec3 hn = ggx_vndf(vec3(dot(v, t), dot(v, b), max(dot(v, n), 1e-4)), roughness * roughness, random(state), random(state));
+			n = normalize(t * hn.x + b * hn.y + n * hn.z);
+		}
+		index = max(look.tint.a, 1.0);
+		tint = max(look.tint.rgb, vec3(1e-4));
+		float share = fresnel(vec3(f0), dot(-d, n)).r;
+		mirror_next = true;
+		mirror_d = reflect(d, n);
+		mirror_weight = vec3(share);
+		weight = vec3(1.0 - share);
+		o = p - n * 0.005;
+		if ((look.geometry.z & SLOT_THIN) != 0u) {
+			stage = BEHIND;
+			weight *= look.tint.rgb;
+		} else {
+			stage = INSIDE;
+			d = refract(d, n, 1.0 / index);
+		}
 	}
-	float index = max(look.tint.a, 1.0);
-	float share = fresnel(vec3(f0), dot(-direction, n)).r;
-	vec3 sum = share * reflection(p + n * 0.005, reflect(direction, n), state, true, 0.6);
-	vec3 through = vec3(1.0 - share);
-	vec3 o = p - n * 0.005;
-	if ((look.geometry.z & SLOT_THIN) != 0u) return sum + through * look.tint.rgb * reflection_lit(o, direction, state);
-	vec3 d = refract(direction, n, 1.0 / index);
-	for (int i = 0; i < 4; i++) {
-		Payload hit = closest(o, d, 60.0, RAY_MATCH | RAY_GLASS, gl_RayFlagsNoneEXT, false);
-		if (hit.found == 0u) return sum + through * pt_hook_sky(d, true);
-		through *= pow(max(look.tint.rgb, vec3(1e-4)), vec3(hit.distance));
-		if ((slots[instance_slot(hit.instance)].geometry.z & SLOT_GLASS) == 0u) return sum + through * hit_light_lit(hit, o, d, state);
-		vec3 q = o + d * hit.distance;
-		vec3 leaving = refract(d, hit.normal, index);
-		if (dot(leaving, leaving) > 0.0) return sum + through * reflection_lit(q - hit.normal * 0.005, leaving, state);
-		d = reflect(d, hit.normal);   // mirrored inside
-		o = q + hit.normal * 0.005;
+	for (int i = 0; i < 8; i++) {
+		uint mask = stage == INSIDE ? RAY_MATCH | RAY_GLASS : (stage == LIT_BY ? RAY_ALL : RAY_MATCH | RAY_GLOW);
+		Payload hit = closest(o, d, stage == LIT_BY ? BOUNCE_REACH : 60.0, mask, gl_RayFlagsNoneEXT, false);
+		bool found = hit.found != 0u;
+		if (stage == INSIDE && found) {
+			weight *= pow(tint, vec3(hit.distance));
+			if ((slots[instance_slot(hit.instance)].geometry.z & SLOT_GLASS) != 0u) {
+				vec3 q = o + d * hit.distance;
+				vec3 leaving = refract(d, hit.normal, index);
+				if (dot(leaving, leaving) > 0.0) {
+					stage = BEHIND;
+					d = leaving;
+					o = q - hit.normal * 0.005;
+				} else {
+					d = reflect(d, hit.normal);
+					o = q + hit.normal * 0.005;
+				}
+				continue;
+			}
+			stage = BEHIND;
+		}
+		if (spheres && (stage == MIRRORED || stage == BEHIND)) sum += weight * light_spheres(o, d, found ? hit.distance : 60.0);
+		if (found) {
+			vec3 q = o + d * hit.distance + hit.normal * 0.03, hit_normal = hit.normal;
+			Slot look = slots[instance_slot(hit.instance)];
+			vec3 albedo = look.tint.rgb * surface_albedo(look, hit.uv, 1.0).rgb;
+			vec3 light = hit_light(hit, o, d, stage == BEHIND ? 0.0 : (stage == LIT_BY ? frame.ambient.w : 0.6), state);
+			if (stage == LIT_BY) {
+				float peak = dot(light, vec3(0.3, 0.6, 0.1));
+				if (peak > INDIRECT_CLAMP) light *= INDIRECT_CLAMP / peak;
+			}
+			sum += weight * light;
+			if (stage == BEHIND) {
+				stage = LIT_BY;
+				weight *= albedo;
+				vec3 t, b;
+				basis(hit_normal, t, b);
+				float r = sqrt(random(state)), phi = 6.2831853 * random(state);
+				d = normalize(t * r * cos(phi) + b * r * sin(phi) + hit_normal * sqrt(max(0.0, 1.0 - r * r)));
+				o = q;
+				continue;
+			}
+		} else sum += weight * pt_hook_sky(d, stage != LIT_BY);
+		if (!mirror_next) break;
+		mirror_next = false;
+		stage = MIRRORED;
+		weight = mirror_weight;
+		o = p + n * 0.005;
+		d = mirror_d;
 	}
 	return sum;
 }
@@ -1187,11 +1218,9 @@ void main() {
 	uint samples = max(frame.counts.z, 1u);
 	vec3 sun = frame.sun_direction.xyz;
 	vec3 painted;
-	if (seen_through) {
-		// Black in the raster: all its light is its own.
-		samples = 1u;
-		specular = glass(surface.position, view_direction, normal, slots[surface.slot], roughness, f0, state);
-	} else if (pt_hook_shade(surface, origin, mask, state, painted)) {
+	// Glass is black in the raster: all its light comes by its own rays.
+	if (seen_through) samples = 1u;
+	if (!seen_through && pt_hook_shade(surface, origin, mask, state, painted)) {
 		lighting = painted;
 		samples = 1u;
 	} else for (uint s = 0u; s < samples; s++) {
@@ -1200,7 +1229,7 @@ void main() {
 		state = 0u;
 		// Sun: soft shadow through a cone of its angular size.
 		float n_dot_l = dot(normal, sun);
-		if (n_dot_l > 0.0 && frame.sun_color.w > 0.5) {
+		if (!seen_through && n_dot_l > 0.0 && frame.sun_color.w > 0.5) {
 			vec3 t, b;
 			basis(sun, t, b);
 			float r = sqrt(random(state)) * frame.sun_direction.w, phi = 6.2831853 * random(state);
@@ -1212,33 +1241,44 @@ void main() {
 		}
 		float level;
 		vec3 sample_specular;
-		gathered.lamps += point_light(origin, normal, mask, state, level, v, fallback ? 0.0 : sheen_roughness, sheen_f0, sample_specular);
-		specular += sample_specular;
-		effect_now = level;
+		if (!seen_through) {
+			gathered.lamps += point_light(origin, normal, mask, state, level, v, fallback ? 0.0 : sheen_roughness, sheen_f0, sample_specular);
+			specular += sample_specular;
+			effect_now = level;
+		}
 
 		// Glossy surfaces: one GGX reflection ray (visible normals), weighted by Fresnel and masking.
+		bool follows = seen_through;
+		vec3 ray = view_direction, share = vec3(1.0);
+		float lobe = roughness;
 		if (reflects) {
 			float alpha = max(roughness * roughness, 0.0004);
 			// a streak's lobe is long along tf (towards the viewer) and thin across it
 			float alpha_t = alpha * (1.0 + 4.0 * streak), alpha_b = alpha * (1.0 - 0.8 * streak);
-			float lobe = streak > 0.0 ? sqrt(alpha_b) : roughness;
+			if (streak > 0.0) lobe = sqrt(alpha_b);
 			vec3 hn = ggx_vndf_aniso(v_tangent, alpha_t, alpha_b, random(state), random(state));
 			vec3 h = normalize(tf * hn.x + bf * hn.y + normal * hn.z);
-			vec3 l = reflect(-v, h);
-			float nl = dot(normal, l);
-			if (nl > 0.0 && dot(surface.geometric_normal, l) > 0.0) {
-				vec3 tint = mix(vec3(f0), albedo_seen, metal);
-				// (lamp spheres for true mirrors only: a streak ray finds them too rarely to pay the loop)
-				vec3 seen = reflection(origin, l, state, roughness < SPHERE_ROUGHNESS, 0.6);
+			ray = reflect(-v, h);
+			float nl = dot(normal, ray);
+			follows = nl > 0.0 && dot(surface.geometric_normal, ray) > 0.0;
+			share = fresnel(mix(vec3(f0), albedo_seen, metal), dot(v, h)) * smith_g1(nl, sqrt(alpha_t * alpha_b));
+		}
+		if (follows) {
+			// (lamp spheres for true mirrors only: a streak ray finds them too rarely to pay the loop)
+			vec3 seen = follow(origin, ray, seen_through ? surface.slot : NO_SLOT, surface.position, normal, roughness, f0,
+				seen_through || roughness < SPHERE_ROUGHNESS, state);
+			if (seen_through) specular += seen;
+			else {
 				// Glossy rays find small bright emitters (lamp heads) only now and then: clamp those
 				// sparkles, harder the rougher the surface (light samples give its highlights).
 				// (streaks: a low cap and a long history smooth them into smears rather than sparkles)
 				float limit = streak > 0.0 ? 3.0 : mix(40.0, 0.4, smoothstep(0.05, 0.35, lobe));
 				float peak = max(seen.r, max(seen.g, seen.b));
 				if (peak > limit) seen *= limit / peak;
-				reflected += fresnel(tint, dot(v, h)) * smith_g1(nl, sqrt(alpha_t * alpha_b)) * seen;
+				reflected += share * seen;
 			}
 		}
+		if (seen_through) break;
 
 		// A cosine-weighted diffuse path. Each hit passes on its albedo's
 		// colour, adds its emission, the sun and a light reaching it; an
@@ -1631,8 +1671,8 @@ vec3 pt_hook_composite(PtPixel p) {
 ## size of frame.user[], "user_textures" how many textures the game brings.
 static func sources(setup: Dictionary) -> Dictionary:
 	var head := "#version 460\n"
-	var defines := "#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
-		maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
+	var defines := "#define PT_GLOWS %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
+		int(bool(setup.get("glows", false))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
 	var ray_head := head + "#extension GL_EXT_ray_tracing : require\n" + defines + FRAME + SCENE
 	var screen_head := head + defines + FRAME
 	return {"expand": head + defines + FRAME.replace("set = 0, binding = 0", "set = 1, binding = 0") + EXPAND.replace("//DEFORM", String(setup.get("deform", ""))),

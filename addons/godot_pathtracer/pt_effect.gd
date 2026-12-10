@@ -20,6 +20,7 @@ extends CompositorEffect
 ##   lights                      light budget
 ##   layer_size, layers          texture array (square RGBA8 layers)
 ##   motion                      false to do without the raster's motion vectors
+##   glows                       true to light the scene from glowing surfaces (frame.glows)
 ##   nearest                     true for nearest texels (pixel art), else linear
 ##
 ## ops, in order:
@@ -106,6 +107,7 @@ var _deform_vec4 := 0
 var _denoiser: Object
 var _open_flags := SURFACE_ALPHA | SURFACE_THIN
 var _all_open := false
+var _with_glows := false
 var _frame_bytes := 0
 var _sources := {}
 
@@ -217,6 +219,7 @@ func _init(setup := {}) -> void:
 	_user_textures = int(setup.get("user_textures", 0))
 	if String(setup.get("deform", "")) != "": _deform_vec4 = maxi(int(setup.get("deform_vec4", 0)), 1)
 	_denoiser = setup.get("denoiser")
+	_with_glows = bool(setup.get("glows", false))
 	_open_flags |= int(setup.get("open_flags", 0))
 	_all_open = not setup.has("open_flags") and "PT_HOOK_OPEN" in String(setup.get("hooks", ""))
 	_frame_bytes = SHADERS.FRAME_BYTES + _user_vec4 * 16
@@ -741,9 +744,11 @@ func _glow(op: Array) -> void:
 	slot.bounds = op[4]
 	_rd.buffer_update(_glows, slot.corner / 3 * 8, mini(table.size(), slot.corners / 3 * 8), table)
 
-## Light records of the glowing surfaces (pt_shaders.gd is_glow), two each.
-func _glow_records(glows: Array) -> PackedFloat32Array:
+## Light records of the glowing surfaces (pt_shaders.gd is_glow), and as many
+## of their transforms.
+func _glow_records(glows: Array) -> Array[PackedFloat32Array]:
 	var records := PackedFloat32Array()
+	var turns := PackedFloat32Array()
 	for glow: Array in glows:
 		var slot: Dictionary = _slots.get(glow[0], {})
 		if slot.is_empty() or not slot.posed or not slot.has("area"): continue
@@ -756,10 +761,10 @@ func _glow_records(glows: Array) -> PackedFloat32Array:
 		var y := place.basis.y
 		var z := place.basis.z
 		var o := place.origin
-		records.append_array([at.x, at.y, at.z, bounds.size.length() * 0.5, radiance.r, radiance.g, radiance.b, float(glow[3]),
-			slot.index, slot.corners / 3, slot.area * scale, -4.0, slot.area, 0.0, 0.0, -1.0,
-			x.x, y.x, z.x, o.x, x.y, y.y, z.y, o.y, x.z, y.z, z.z, -5.0, o.z, 0.0, 0.0, -1.0])
-	return records
+		records.append_array([at.x, at.y, at.z, bounds.size.length() * 0.5, radiance.r, radiance.g, radiance.b, float(glow[3]) + bounds.size.length() * 0.5,
+			slot.index, slot.corners / 3, slot.area * scale, -4.0, slot.area, 0.0, 0.0, -1.0])
+		turns.append_array([x.x, y.x, z.x, o.x, x.y, y.y, z.y, o.y, x.z, y.z, z.z, o.z, 0.0, 0.0, 0.0, 0.0])
+	return [records, turns]
 
 func _deform(id: int, bytes: PackedByteArray) -> void:
 	var slot: Dictionary = _slots.get(id, {})
@@ -958,18 +963,27 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	at = _put4(data, at, Vector4(_previous_camera.x, _previous_camera.y, _previous_camera.z, 1.0))
 	for key: String in ["sun_direction", "sun_color", "ambient"]: at = _put4(data, at, frame[key])
 	var lights: PackedFloat32Array = frame.lights
-	if frame.has("glows"):
+	var light_count := lights.size() / LIGHT_FLOATS
+	if _with_glows and frame.has("glows"):
 		# A copy: the packet's own must stay as it came.
 		lights = lights.duplicate()
 		# They come first: one without a record gives no light at all.
 		var glowing := _glow_records(frame.glows)
-		var room := light_limit / 2 * 2 * LIGHT_FLOATS
-		if glowing.size() > room: glowing.resize(room)
-		room = light_limit * LIGHT_FLOATS - glowing.size()
+		var glow_lights := glowing[0]
+		var turns := glowing[1]
+		var room := light_limit / 2 * LIGHT_FLOATS
+		if glow_lights.size() > room:
+			glow_lights.resize(room)
+			turns.resize(room)
+		room = light_limit * LIGHT_FLOATS - 2 * glow_lights.size()
 		if lights.size() > room: lights.resize(room)
-		lights.append_array(glowing)
-	var light_count := mini(lights.size() / LIGHT_FLOATS, light_limit)
-	if light_count > 0: _rd.buffer_update(_light_buffer, 0, light_count * LIGHT_FLOATS * 4, lights.to_byte_array())
+		light_count = (lights.size() + glow_lights.size()) / LIGHT_FLOATS
+		for i in glow_lights.size() / LIGHT_FLOATS: glow_lights[i * LIGHT_FLOATS + 13] = light_count + i
+		lights.append_array(glow_lights)
+		lights.append_array(turns)
+	light_count = mini(light_count, light_limit)
+	if not lights.is_empty():
+		_rd.buffer_update(_light_buffer, 0, mini(lights.size(), light_limit * LIGHT_FLOATS) * 4, lights.to_byte_array())
 	for value: int in [_frame_number, size.x, size.y, flags, light_count, int(frame.history), int(frame.samples), int(frame.bounces)]:
 		data.encode_u32(at, value)
 		at += 4

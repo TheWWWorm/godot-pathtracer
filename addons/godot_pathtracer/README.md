@@ -34,7 +34,7 @@ does anything that cannot be traced.
 
     tracer.quality = "medium"            # low, medium, high, ultra; "" leaves the values below alone
     tracer.resolution_scale = 2          # light one pixel of each 2 x 2 a frame
-    tracer.glowing_lights = false        # emissive surfaces light by chance only (noisier, faster)
+    tracer.glowing_lights = false        # before start(): emissive surfaces light by chance only (noisier, faster)
     tracer.refresh_sky()                 # after changing the environment's sky
     tracer.reset_history()               # after a cut to somewhere else
 
@@ -67,6 +67,7 @@ The look is changed from outside, by the setup given to `Effect.new(setup)`:
 | `denoiser` | An object that smooths the picture in the addon's place |
 | `motion` | `false` to do without motion vectors |
 | `vertices`, `corners`, `objects`, `lights`, `layers`, `layer_size` | Budgets |
+| `glows` | `true` to light the scene from glowing surfaces (`frame.glows`). `pt_tracer.gd` asks for it itself |
 | `nearest` | Nearest texels, for pixel art |
 
 A game defines a hook's macro, `PT_HOOK_` and its name, and its function:

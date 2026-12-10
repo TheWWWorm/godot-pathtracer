@@ -40,7 +40,7 @@ var light_size := 0.1
 ## Sky radiance for rays that escape (linear); null = the environment's sky, or its ambient.
 var sky: Variant = null
 var reflections := 1.0
-## Glowing surfaces light the scene as lamps do.
+## Glowing surfaces light the scene as lamps do. Set it before start().
 var glowing_lights := true
 ## How many do; any more light it by chance only, as bounces find them. Each
 ## takes two places of the light budget.
@@ -82,7 +82,7 @@ func start(root: Node3D, camera: Camera3D, environment: Environment, sun: Direct
 	_camera = camera
 	_environment = environment
 	_sun = sun
-	_effect = Effect.new(setup)
+	_effect = Effect.new({"glows": glowing_lights}.merged(setup, true))
 	_scene = PtScene.new(_effect)
 	_effect.prepare_soon()
 	var compositor := camera.compositor
