@@ -47,7 +47,10 @@ var _next_sheet := 0
 var _free_sheets: Array[int] = []
 var _sheet_codes := {}     # layer (from effect.layers on) -> what the shader takes for it
 var _layers_warned := false
-var _arrays_cache := {}    # "mesh:surface" -> arrays
+# Mesh instance id -> {surface: arrays}. Reading a mesh back stalls the frame,
+# so this outlives the scene: tracing switched off and on again reads nothing.
+static var _arrays_cache := {}
+static var _arrays_sweep := 256   # how many meshes it may hold before the freed ones go
 static var _average_cache := {}
 static var _finish_cache := {}
 
@@ -75,7 +78,6 @@ func clear() -> void:
 	_next_sheet = 0
 	_free_sheets.clear()
 	_sheet_codes.clear()
-	_arrays_cache.clear()
 
 func surface_count() -> int:
 	return _users.size()
@@ -125,11 +127,11 @@ func pose(id: int, positions: PackedVector3Array) -> void:
 ## Skins a dynamic surface on the GPU from then on. `binds`: how many matrices
 ## each bones() call brings. False when the mesh surface holds no weights.
 func skin(id: int, mesh: Mesh, index: int, binds: int) -> bool:
-	var arrays := mesh.surface_get_arrays(index)
-	if arrays.is_empty() or arrays[Mesh.ARRAY_BONES] == null or arrays[Mesh.ARRAY_WEIGHTS] == null: return false
-	var vertices: int = (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
-	var bones: PackedInt32Array = arrays[Mesh.ARRAY_BONES]
-	var weights: PackedFloat32Array = arrays[Mesh.ARRAY_WEIGHTS]
+	var arrays := _arrays(mesh, index)
+	if not arrays.has("bones"): return false
+	var vertices: int = arrays.vertices
+	var bones: PackedInt32Array = arrays.bones
+	var weights: PackedFloat32Array = arrays.weights
 	if vertices == 0 or bones.size() < vertices * 4: return false
 	var stride := bones.size() / vertices
 	if stride > 4:
@@ -196,17 +198,26 @@ func _define(key: String, arrays: Dictionary, look: Dictionary, dynamic: bool) -
 		_ops.append(["glow", id, glow[0], glow[1], glow[2]])
 	return id
 
-func _arrays(mesh: Mesh, index: int) -> Dictionary:
-	var key := "%d:%d" % [mesh.get_instance_id(), index]
-	if _arrays_cache.has(key): return _arrays_cache[key]
-	var result := read_arrays(mesh, index)
-	_arrays_cache[key] = result
-	return result
+static func _arrays(mesh: Mesh, index: int) -> Dictionary:
+	var id := mesh.get_instance_id()
+	if not _arrays_cache.has(id):
+		if _arrays_cache.size() >= _arrays_sweep:
+			for known: int in _arrays_cache.keys():
+				if not is_instance_id_valid(known): _arrays_cache.erase(known)
+			_arrays_sweep = maxi(256, _arrays_cache.size() * 2)
+		_arrays_cache[id] = {}
+		mesh.changed.connect(_forget.bind(id), CONNECT_ONE_SHOT)
+	var surfaces: Dictionary = _arrays_cache[id]
+	if not surfaces.has(index): surfaces[index] = read_arrays(mesh, index)
+	return surfaces[index]
+
+static func _forget(mesh_id: int) -> void:
+	_arrays_cache.erase(mesh_id)
 
 static func primitive(mesh: Mesh, index: int) -> int:
 	return (mesh as ArrayMesh).surface_get_primitive_type(index) if mesh is ArrayMesh else Mesh.PRIMITIVE_TRIANGLES
 
-## A triangle surface's arrays as bytes, or {}.
+## A triangle surface's arrays as bytes (a skinned one's bones and weights too), or {}.
 static func read_arrays(mesh: Mesh, index: int) -> Dictionary:
 	if index >= mesh.get_surface_count() or primitive(mesh, index) != Mesh.PRIMITIVE_TRIANGLES: return {}
 	var arrays := mesh.surface_get_arrays(index)
@@ -219,7 +230,11 @@ static func read_arrays(mesh: Mesh, index: int) -> Dictionary:
 	var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV] if arrays[Mesh.ARRAY_TEX_UV] != null else PackedVector2Array()
 	if uv.size() != vertices.size(): uv.resize(vertices.size())
 	if vertices.is_empty() or indices.is_empty(): return {}
-	return {"positions": vertices.to_byte_array(), "vertices": vertices.size(), "index": indices.to_byte_array(), "uv": uv.to_byte_array()}
+	var result := {"positions": vertices.to_byte_array(), "vertices": vertices.size(), "index": indices.to_byte_array(), "uv": uv.to_byte_array()}
+	if arrays[Mesh.ARRAY_BONES] != null and arrays[Mesh.ARRAY_WEIGHTS] != null:
+		result["bones"] = arrays[Mesh.ARRAY_BONES]
+		result["weights"] = arrays[Mesh.ARRAY_WEIGHTS]
+	return result
 
 ## For geometry that gives light: [alias table, area, bounds]. The table picks
 ## a triangle by its area (Vose's method: a share to keep the one picked, and

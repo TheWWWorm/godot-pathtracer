@@ -14,10 +14,10 @@ ADDON = ROOT / "addons" / "godot_pathtracer"
 
 
 def digest(folder):
-    """One hash of every file but VERSION, whatever its line endings."""
+    """One hash of every file but VERSION and Godot's own .uid files, whatever its line endings."""
     total = hashlib.sha256()
     for path in sorted(folder.rglob("*")):
-        if path.is_file() and path.name != "VERSION":
+        if path.is_file() and path.name != "VERSION" and path.suffix != ".uid":
             total.update(path.relative_to(folder).as_posix().encode())
             total.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return total.hexdigest()[:16]
