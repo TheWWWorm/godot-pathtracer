@@ -112,6 +112,8 @@ const uint RAY_OWN_GEOMETRY = 8u;
 const uint RAY_GLASS = 16u;
 const uint RAY_NO_SUN = 32u;
 const uint RAY_GLOW = 64u;
+// Seen by every ray but those that look for a shadow.
+const uint RAY_SHADELESS = 128u;
 const uint RAY_SUN = 15u;      // what shadows the sun
 const uint RAY_MATCH = 41u;    // what the raster draws: GEOMETRY, OWN_GEOMETRY, NO_SUN
 const uint RAY_ALL = 47u;      // all that is solid: RAY_SUN and NO_SUN
@@ -428,9 +430,15 @@ struct PtHit {
 	vec3 direction;         // of the ray
 	vec2 uv;
 	float distance;
+	bool mirrored;          // a reflection's or a look through glass, else a bounce's
 	vec3 albedo;
 	vec3 emission;
 };
+
+// How far the bounce path being traced got at first (1e6: to the sky), for
+// pt_hook_indirect and the hooks after it; negative before that. A short way
+// means a corner, as ambient occlusion has it.
+float pt_first_bounce = -1.0;
 
 // The light a surface receives, by where it came from.
 struct PtLight {
@@ -856,7 +864,7 @@ vec3 mapped_normal(inout Payload hit, Slot look) {
 
 // The light leaving a hit towards the ray that found it: its emission, and its
 // albedo times the sun, one lamp and the sky's flat light (open: the share of it that gets there).
-vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, inout uint state) {
+vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, bool mirrored, inout uint state) {
 	Slot look = slots[instance_slot(hit.instance)];
 	PtHit h;
 	h.slot = instance_slot(hit.instance);
@@ -866,6 +874,7 @@ vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, inout uint state) 
 	h.direction = d;
 	h.uv = hit.uv;
 	h.distance = hit.distance;
+	h.mirrored = mirrored;
 	h.albedo = look.tint.rgb * surface_albedo(look, hit.uv, 1.0).rgb;
 	h.emission = surface_emission(look, hit.uv, 1.0);
 	pt_hook_hit(h);
@@ -927,7 +936,7 @@ vec3 follow(vec3 o, vec3 d, uint slot, vec3 p, vec3 n, float roughness, float f0
 		}
 	}
 	for (int i = 0; i < 8; i++) {
-		uint mask = stage == INSIDE ? RAY_MATCH | RAY_GLASS : (stage == LIT_BY ? RAY_ALL : RAY_MATCH | RAY_GLOW);
+		uint mask = RAY_SHADELESS | (stage == INSIDE ? RAY_MATCH | RAY_GLASS : (stage == LIT_BY ? RAY_ALL : RAY_MATCH | RAY_GLOW));
 		Payload hit = closest(o, d, stage == LIT_BY ? BOUNCE_REACH : 60.0, mask, gl_RayFlagsNoneEXT, false);
 		bool found = hit.found != 0u;
 		if (stage == INSIDE && found) {
@@ -952,7 +961,7 @@ vec3 follow(vec3 o, vec3 d, uint slot, vec3 p, vec3 n, float roughness, float f0
 			vec3 q = o + d * hit.distance + hit.normal * 0.03, hit_normal = hit.normal;
 			Slot look = slots[instance_slot(hit.instance)];
 			vec3 albedo = look.tint.rgb * surface_albedo(look, hit.uv, 1.0).rgb;
-			vec3 light = hit_light(hit, o, d, stage == BEHIND ? 0.0 : (stage == LIT_BY ? frame.ambient.w : 0.6), state);
+			vec3 light = hit_light(hit, o, d, stage == BEHIND ? 0.0 : (stage == LIT_BY ? frame.ambient.w : 0.6), stage != LIT_BY, state);
 			if (stage == LIT_BY) {
 				float peak = dot(light, vec3(0.3, 0.6, 0.1));
 				if (peak > INDIRECT_CLAMP) light *= INDIRECT_CLAMP / peak;
@@ -1036,7 +1045,7 @@ float pt_hook_falloff(uint light, float d) { return light_falloff(d, lights[ligh
 #ifndef PT_HOOK_LAMPS
 vec3 pt_hook_lamps(vec3 received, float level) { return received; }
 #endif
-// Grades the light of one bounce path.
+// Grades the light of one bounce path (pt_first_bounce: how far it got at first).
 #ifndef PT_HOOK_INDIRECT
 vec3 pt_hook_indirect(vec3 light) { return light; }
 #endif
@@ -1097,7 +1106,7 @@ void main() {
 	vec3 view_direction = (world - eye) / max(distance_to_eye, 1e-4);
 	// Rasterization chose the visible surface. Find it in the traced scene
 	// around that depth (a wider second look catches small mismatches).
-	uint primary_mask = ((frame.info.w & 8u) != 0u ? RAY_ALL : RAY_MATCH) | RAY_GLASS;
+	uint primary_mask = ((frame.info.w & 8u) != 0u ? RAY_ALL : RAY_MATCH) | RAY_GLASS | RAY_SHADELESS;
 	float tolerance = MATCH_NEAR(distance_to_eye);
 	Payload first;
 	for (int attempt = 0; attempt < 2; attempt++) {
@@ -1312,13 +1321,15 @@ void main() {
 		vec3 indirect = vec3(0.0);
 		vec3 p = origin, n = normal;
 		uint path_mask = mask;
+		pt_first_bounce = -1.0;
 		for (int i = 0; i < BOUNCES; i++) {
 			state = 16u + 16u * uint(i);
 			vec3 t, b;
 			basis(n, t, b);
 			float r = sqrt(random(state)), phi = 6.2831853 * random(state);
 			vec3 direction = normalize(t * r * cos(phi) + b * r * sin(phi) + n * sqrt(max(0.0, 1.0 - r * r)));
-			Payload bounce = closest(p, direction, BOUNCE_REACH, path_mask | RAY_GLOW, gl_RayFlagsNoneEXT, false);
+			Payload bounce = closest(p, direction, BOUNCE_REACH, path_mask | RAY_GLOW | RAY_SHADELESS, gl_RayFlagsNoneEXT, false);
+			if (i == 0) pt_first_bounce = bounce.found == 0u ? 1e6 : bounce.distance;
 			if (bounce.found == 0u) {
 				indirect += throughput * pt_hook_sky(direction, false);
 				break;
@@ -1332,6 +1343,7 @@ void main() {
 			h.direction = direction;
 			h.uv = bounce.uv;
 			h.distance = bounce.distance;
+			h.mirrored = false;
 			h.albedo = hit_look.tint.rgb * surface_albedo(hit_look, bounce.uv, 2.0).rgb;
 			// Emission the lights already stand for is not counted twice.
 			h.emission = (hit_look.geometry.z & SLOT_LIGHT_EMITTER) == 0u ? surface_emission(hit_look, bounce.uv, 2.0) : vec3(0.0);

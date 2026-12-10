@@ -81,6 +81,7 @@ const RAY_OWN_GEOMETRY := 8
 const RAY_GLASS := 16
 const RAY_NO_SUN := 32
 const RAY_GLOW := 64
+const RAY_SHADELESS := 128
 ## frame.view_flags.
 const VIEW_LIGHT := 2
 const VIEW_MATCH := 4
@@ -298,7 +299,8 @@ func queue_reset(full := true) -> void:
 	_pending_ops = []
 	pending.append(["reset", full])
 	if full: _pending_history_reset = true
-	RenderingServer.call_on_render_thread(_accept_ops.bind(pending))
+	# (a disabled effect is not called for a frame: it lets go of the scene now)
+	RenderingServer.call_on_render_thread(_accept_ops.bind(pending, not enabled))
 
 ## The geometry budget is fragmented: every object must be sent anew, after a
 ## queue_reset(false).
@@ -367,10 +369,15 @@ func _accept_packet(ops: Array, instances: Array, frame: Dictionary, reset: bool
 		if reset: history_reset = true
 	_mutex.unlock()
 
-func _accept_ops(ops: Array) -> void:
+func _accept_ops(ops: Array, at_once: bool) -> void:
 	_mutex.lock()
 	if _ready_state not in [FAILED, RELEASED]: _ops.append_array(ops)
+	var now := []
+	if at_once and _ready_state == READY:
+		now = _ops
+		_ops = []
 	_mutex.unlock()
+	if not now.is_empty(): _apply_ops(now)
 
 ## Frees whatever was made, drops the queued updates and marks the effect
 ## failed for good.

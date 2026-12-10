@@ -24,6 +24,9 @@ extends RefCounted
 ##   gives_light                        its emission lights the scene as a lamp does (far
 ##                                      less noise): name it in the frame's "glows" too
 ##   cull_back (default true)           as the raster draws it
+##   vertex_colours                     1: the mesh's vertex colours tint it, 2: and are
+##                                      sRGB. Their mean does: only bounces and mirrors
+##                                      look, the raster draws the surface itself
 ##   words                              two ints for the game's hooks (Slot.more.zw)
 ##   flags                              further Effect.SURFACE_* bits
 ##
@@ -38,6 +41,7 @@ var _ids := {}      # key -> id
 var _keys := {}     # id -> key
 var _users := {}    # id -> users
 var _held := {}     # id -> [texture layers]
+var _shades := {}   # id -> the mean of its vertex colours (as stored), if it has any
 var _glowing := {}  # ids that give light
 var _layers := {}          # Texture2D -> [layer, has alpha]
 var _layer_textures := {}  # layer -> Texture2D
@@ -71,6 +75,7 @@ func clear() -> void:
 	_keys.clear()
 	_users.clear()
 	_held.clear()
+	_shades.clear()
 	_glowing.clear()
 	_layers.clear()
 	_layer_textures.clear()
@@ -112,6 +117,7 @@ func release(id: int) -> void:
 	_keys.erase(id)
 	for layer: int in _held.get(id, []): _release_layer(layer)
 	_held.erase(id)
+	_shades.erase(id)
 	_glowing.erase(id)
 	_ops.append(["free", id])
 
@@ -120,7 +126,7 @@ func set_look(id: int, look: Dictionary) -> void:
 	if not _users.has(id): return
 	if look.get("gives_light", false) != _glowing.has(id): look = look.merged({"gives_light": _glowing.has(id)}, true)
 	var before: Array = _held.get(id, [])
-	var made := _material(look)
+	var made := _material(look, _shades.get(id, Color.WHITE))
 	_held[id] = made[1]
 	for layer: int in before: _release_layer(layer)
 	_ops.append(["material", id, made[0]])
@@ -194,7 +200,8 @@ func _define(key: String, arrays: Dictionary, look: Dictionary, dynamic: bool) -
 	_ids[key] = id
 	_keys[id] = key
 	_users[id] = 1
-	var made := _material(look)
+	if arrays.has("colour"): _shades[id] = arrays.colour
+	var made := _material(look, _shades.get(id, Color.WHITE))
 	_ops.append(["material", id, made[0]])
 	_held[id] = made[1]
 	if look.get("gives_light", false):
@@ -217,6 +224,11 @@ static func _arrays(mesh: Mesh, index: int) -> Dictionary:
 	if not surfaces.has(index): surfaces[index] = read_arrays(mesh, index)
 	return surfaces[index]
 
+## Whether surface() takes this mesh without reading it back from the graphics
+## card, which stalls the frame: a game can put the others off, a few a frame.
+static func is_read(mesh: Mesh, index: int) -> bool:
+	return (_arrays_cache.get(mesh.get_instance_id(), {}) as Dictionary).has(index)
+
 static func _forget(mesh_id: int) -> void:
 	_arrays_cache.erase(mesh_id)
 
@@ -237,6 +249,15 @@ static func read_arrays(mesh: Mesh, index: int) -> Dictionary:
 	if uv.size() != vertices.size(): uv.resize(vertices.size())
 	if vertices.is_empty() or indices.is_empty(): return {}
 	var result := {"positions": vertices.to_byte_array(), "vertices": vertices.size(), "index": indices.to_byte_array(), "uv": uv.to_byte_array()}
+	if arrays[Mesh.ARRAY_COLOR] != null and not (arrays[Mesh.ARRAY_COLOR] as PackedColorArray).is_empty():
+		var colours: PackedColorArray = arrays[Mesh.ARRAY_COLOR]
+		var step := maxi(colours.size() / 256, 1)
+		var sum := Color(0, 0, 0, 0)
+		var seen := 0
+		for i in range(0, colours.size(), step):
+			sum += colours[i]
+			seen += 1
+		result["colour"] = Color(sum / seen, 1.0)
 	if arrays[Mesh.ARRAY_BONES] != null and arrays[Mesh.ARRAY_WEIGHTS] != null:
 		result["bones"] = arrays[Mesh.ARRAY_BONES]
 		result["weights"] = arrays[Mesh.ARRAY_WEIGHTS]
@@ -294,6 +315,7 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 		"uv_scale": Vector2(material.uv1_scale.x, material.uv1_scale.y), "uv_offset": Vector2(material.uv1_offset.x, material.uv1_offset.y),
 		"cull_back": material.cull_mode == BaseMaterial3D.CULL_BACK}
 	if material.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR: look["cutoff"] = material.alpha_scissor_threshold
+	if material.vertex_color_use_as_albedo: look["vertex_colours"] = 2 if material.vertex_color_is_srgb else 1
 	if not material.texture_repeat: look["flags"] = Effect.SURFACE_CLAMP_UV
 	if material.normal_enabled: look["normal_texture"] = material.normal_texture
 	var finished := finish_texture(material)
@@ -316,7 +338,7 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 	return look
 
 ## [64-byte record, texture layers it holds].
-func _material(look: Dictionary) -> Array:
+func _material(look: Dictionary, shade := Color.WHITE) -> Array:
 	var flags := int(look.get("flags", 0))
 	if look.get("emission_multiply", false): flags |= Effect.SURFACE_EMISSION_MULTIPLY
 	if look.get("cull_back", true): flags |= Effect.SURFACE_PRIMARY_CULL_BACK
@@ -331,6 +353,8 @@ func _material(look: Dictionary) -> Array:
 	var albedo := _layer(texture, native)
 	if albedo[0] >= 0: held.append(albedo[0])
 	var tint: Color = look.get("tint", Color.WHITE)
+	var coloured := int(look.get("vertex_colours", 0))
+	if coloured > 0: tint *= shade.srgb_to_linear() if coloured == 2 else shade
 	if albedo[0] < 0 and texture != null:
 		var flat := average(texture)
 		tint = Color(tint.r * flat.r, tint.g * flat.g, tint.b * flat.b)

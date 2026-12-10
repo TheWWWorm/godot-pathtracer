@@ -15,8 +15,9 @@ extends RefCounted
 ##
 ## Glass and water (a material with the meta "pt_glass", its refractive index,
 ## or refraction enabled) are drawn opaque and black, for the tracer to fill in.
-## Anything else blended draws after the tracer and gets the white ambient; give
-## it lights of its own through keep_layers, or a shader of its own.
+## Anything else blended draws after the tracer and would glow in the white
+## ambient: blended_light tints lit StandardMaterial3Ds for it. Otherwise give it
+## lights of its own through keep_layers, or a shader of its own.
 ##
 ## One contract at a time for an environment and its materials. Materials and
 ## lights made by duplicate() meanwhile are put right along with their originals.
@@ -28,6 +29,8 @@ extends RefCounted
 var applied := false
 ## Visual layers the lights still light (blended things with light of their own).
 var keep_layers := 0
+## About the light (linear) blended things stand in; null leaves them be. Set it before apply().
+var blended_light: Variant = null
 const SCREEN_EFFECTS: Array[StringName] = [&"ssao_enabled", &"ssil_enabled", &"sdfgi_enabled", &"ssr_enabled", &"volumetric_fog_enabled"]
 var _environment: Environment
 var _saved := {}
@@ -69,6 +72,7 @@ func undo() -> void:
 	_lights.clear()
 	for held: WeakRef in _materials.values():
 		var base := held.get_ref() as BaseMaterial3D
+		if base != null and base.has_meta("pt_blended"): _unblend(base)
 		if base == null or not base.has_meta("pt_tagged"): continue
 		var finish: Array = base.get_meta("pt_tagged")
 		base.roughness = finish[0]
@@ -147,7 +151,7 @@ static func is_glass(base: BaseMaterial3D) -> bool:
 func add_material(material: Material) -> void:
 	var base := material as BaseMaterial3D
 	if not applied or base == null or _materials.has(base.get_instance_id()): return
-	if base.has_meta("pt_tagged"):
+	if base.has_meta("pt_tagged") or base.has_meta("pt_blended"):
 		_hold(base)   # a duplicate of one of ours, or left so by one that is gone
 		return
 	if base.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED: return
@@ -158,12 +162,30 @@ func add_material(material: Material) -> void:
 		base.refraction_enabled = false
 		base.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
 		base.albedo_color = Color.BLACK
-	elif base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED and base.transparency != BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR: return
+	elif base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED and base.transparency != BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR:
+		_blend(base)
+		return
 	base.set_meta("pt_tagged", [base.roughness, base.metallic, base.metallic_specular])
 	_hold(base)
 	base.roughness = 0.0
 	base.metallic = 0.0
 	base.metallic_specular = 0.0
+
+# [authored colour, the one shown]: a game that fades it meanwhile keeps its fade.
+func _blend(base: BaseMaterial3D) -> void:
+	if not blended_light is Color: return
+	var light: Color = blended_light
+	var own := base.albedo_color
+	var c := own.srgb_to_linear()
+	var shown := Color(minf(c.r * light.r, 1.0), minf(c.g * light.g, 1.0), minf(c.b * light.b, 1.0), own.a).linear_to_srgb()
+	base.set_meta("pt_blended", [own, shown])
+	base.albedo_color = shown
+	_hold(base)
+
+static func _unblend(base: BaseMaterial3D) -> void:
+	var held: Array = base.get_meta("pt_blended")
+	base.remove_meta("pt_blended")
+	if Color(base.albedo_color, 1.0).is_equal_approx(Color(held[1], 1.0)): base.albedo_color = Color(held[0], base.albedo_color.a)
 
 func _hold(base: BaseMaterial3D) -> void:
 	if _materials.size() >= _materials_sweep:

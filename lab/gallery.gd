@@ -36,6 +36,7 @@ func _run_features() -> void:
 	await _check_native()
 	await _check_orthographic()
 	await _check_hooks()
+	await _check_meshes()
 	await _check_manners()
 	_finish()
 
@@ -353,9 +354,97 @@ func _check_manners() -> void:
 	_result("another camera sees the ordinary light", _environment.ambient_light_color.is_equal_approx(Color(0.3, 0.3, 0.3)) and look.roughness > 0.6)
 	_camera.current = true
 	_result("and tracing goes on with its own", await _traced(5) and _environment.ambient_light_color == Color.WHITE)
+	# Switched off with its scene to forget: the graphics card forgets it then.
+	var effect: Effect = _tracer._effect
+	var held: int = effect.limits().slots
+	_tracer.set_process(false)
+	effect.enabled = false
+	effect.queue_reset()
+	await _frames(4)
+	_result("a scene forgotten while switched off is let go", held > 0 and int(effect.limits().slots) == 0, "%s held, %s after" % [held, effect.limits().slots])
+	_tracer.set_process(true)
 	_tracer.stop()
 	_result("a material duplicated meanwhile is put right", is_equal_approx(copy.roughness, 0.7) and is_equal_approx(copy.metallic, 0.3) and is_equal_approx(look.roughness, 0.7))
 	_result("and a lamp", lamp_copy.light_cull_mask == lamp.light_cull_mask and lamp.light_cull_mask != 0 and not lamp_copy.has_meta("pt_saved"))
+
+## Shadows, colours and odd shapes of meshes; many of them at once.
+func _check_meshes() -> void:
+	var under := []
+	for cast: int in [GeometryInstance3D.SHADOW_CASTING_SETTING_ON, GeometryInstance3D.SHADOW_CASTING_SETTING_OFF, GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY]:
+		await _clear(1.0, Color.BLACK)
+		_sun.rotation_degrees = Vector3(-60, 180, 0)
+		_put(_box_mesh(Vector3(8, 0.2, 8)), _material(Color(0.6, 0.6, 0.6)), Vector3(0, -0.1, 0))
+		_put(_ball(0.4), _material(Color(0.1, 0.1, 0.1)), Vector3(0, 1.5, -0.87)).cast_shadow = cast
+		_look(Vector3(0, 5, 1.2), Vector3.ZERO)
+		if not await _trace(40): return
+		under.append(_centre(await _shot("shadow_%d" % cast)).get_luminance())
+	_sun.rotation_degrees = Vector3(-55, 30, 0)
+	_result("a mesh that casts no shadow throws none", under[0] < 0.1 and under[1] > 0.4 and under[2] < 0.1, "%.2f, without %.2f, only %.2f" % under)
+
+	# A red box by its vertex colours alone, seen in a mirror.
+	await _clear(0.0, Color(0.8, 0.8, 0.8))
+	var tool := SurfaceTool.new()
+	tool.create_from(_box_mesh(Vector3(6, 2, 0.1)), 0)
+	var arrays := tool.commit_to_arrays()
+	var red := PackedColorArray()
+	red.resize((arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size())
+	red.fill(Color(1, 0.05, 0.05))
+	arrays[Mesh.ARRAY_COLOR] = red
+	var painted := ArrayMesh.new()
+	painted.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var by_vertex := _material(Color.WHITE)
+	by_vertex.vertex_color_use_as_albedo = true
+	_put(painted, by_vertex, Vector3(0, 1, 2))
+	_put(_box_mesh(Vector3(8, 4, 0.1)), _material(Color.WHITE, 0.02, 1.0), Vector3(0, 1, -2))
+	_look(Vector3(0, 1, 1.8), Vector3(0, 1, -2))
+	if not await _trace(30): return
+	var seen := _centre(await _shot("vertex_colours"))
+	_result("vertex colours show in a mirror", seen.r > 0.2 and seen.g < seen.r * 0.5, str(seen))
+
+	# Turned inside out by its scale, and drawn all the same.
+	await _clear(0.8, Color(0.3, 0.3, 0.3))
+	_put(_box_mesh(Vector3(6, 0.2, 6)), _material(Color(0.6, 0.6, 0.6)), Vector3(0, -0.1, 0))
+	var cone := CylinderMesh.new()
+	cone.top_radius = 0.0
+	_put(cone, _material(Color(0.8, 0.4, 0.3)), Vector3(0, 1, 0), Vector3(0, 0, 20)).scale = Vector3(-1, 1, 1)
+	_look(Vector3(2, 2.5, 4), Vector3(0, 0.8, 0))
+	_tracer.view_flags = Effect.VIEW_MATCH
+	if not await _trace(5): return
+	var counts := _match_counts(await _shot("mirrored_match"))
+	_result("a mirrored mesh is found", counts.y + counts.z < 0.0005, "missed %.2f%%" % ((counts.y + counts.z) * 100.0))
+
+	# Smoke in a dim room is dim.
+	await _clear(0.0, Color(0.1, 0.1, 0.1))
+	var smoke := _material(Color(1, 1, 1, 0.9))
+	smoke.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	var quad := QuadMesh.new()
+	quad.size = Vector2(4, 4)
+	_put(quad, smoke, Vector3(0, 1, 0))
+	_put(_box_mesh(Vector3(6, 0.2, 6)), _material(Color(0.6, 0.6, 0.6)), Vector3(0, -0.1, 0))
+	_look(Vector3(0, 1, 2), Vector3(0, 1, 0))
+	await _frames(4)
+	var raster := _centre(await _shot("smoke_raster"))
+	if not await _trace(5): return
+	var traced := _centre(await _shot("smoke_traced"))
+	_tracer.stop()
+	_result("what blends stands in the scene's light", _apart(raster, traced) < 0.1 and smoke.albedo_color.is_equal_approx(Color(1, 1, 1, 0.9)), "%s, %s" % [raster, traced])
+
+	# A level arrives at once: no frame takes it all in.
+	await _clear(0.5, Color(0.3, 0.3, 0.3))
+	_put(_box_mesh(Vector3(30, 0.2, 30)), _material(Color(0.6, 0.6, 0.6)), Vector3(0, -0.1, 0))
+	_look(Vector3(0, 6, 12), Vector3.ZERO)
+	if not await _trace(5): return
+	for i in 120:
+		var dense := _ball(0.4)
+		dense.radial_segments = 100 + i
+		dense.rings = 60
+		_put(dense, _material(Color(0.5, 0.5, 0.5)), Vector3(i % 12 * 2 - 11, 0.5, i / 12 * 2 - 9))
+	var waited := 0
+	await _frames(2)
+	while int(_tracer.stats().get("waiting", 0)) > 0 and waited < 600:
+		waited += 1
+		await _frames(1)
+	_result("a level is taken in over several frames", waited > 0 and int(_tracer.stats().objects) == 121, "%d frames, %s objects" % [waited, _tracer.stats().objects])
 
 ## Every hook at once: they compile together and each has its say.
 func _check_hooks() -> void:
@@ -371,13 +460,13 @@ func _check_hooks() -> void:
 bool pt_hook_open(Slot look, vec3 p) { return look.more.z == 7u; }
 void pt_hook_surface(inout PtSurface s) { s.tag = 0.5; }
 bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light) { light = vec3(0.0); return false; }
-void pt_hook_hit(inout PtHit h) { h.albedo *= texture(user_textures[0], h.uv).rgb; }
+void pt_hook_hit(inout PtHit h) { if (!h.mirrored) h.albedo *= texture(user_textures[0], h.uv).rgb; }
 vec3 pt_hook_sky(vec3 direction, bool mirrored) { return vec3(0.1); }
 float pt_hook_cosine(float n_dot_l) { return n_dot_l > 0.0 ? 1.0 : 0.0; }
 vec3 pt_hook_sun(float n_dot_l, uint slot) { return frame.user[0].rgb * pt_hook_cosine(n_dot_l); }
 float pt_hook_falloff(uint light, float d) { return 1.0; }
 vec3 pt_hook_lamps(vec3 received, float level) { return received; }
-vec3 pt_hook_indirect(vec3 light) { return light; }
+vec3 pt_hook_indirect(vec3 light) { return pt_first_bounce < 1e5 ? light : light * 0.5; }
 vec3 pt_hook_lighting(PtSurface s, PtLight light) { return light.sun * 0.5; }
 vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state) { return vec3(0.0); }
 vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state) { return vec3(0.0); }

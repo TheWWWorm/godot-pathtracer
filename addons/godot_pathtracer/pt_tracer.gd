@@ -45,6 +45,9 @@ var glowing_lights := true
 ## How many do; any more light it by chance only, as bounces find them. Each
 ## takes two places of the light budget.
 var glow_limit := 12
+## Milliseconds a frame may go into reading new meshes; the rest wait, and
+## tracing begins once all are in. 0 reads everything at once, in one long frame.
+var read_time := 6.0
 ## pt_quality.gd level; "" = the values above.
 var quality := ""
 
@@ -58,6 +61,7 @@ var _contract := Contract.new()
 var _objects := {}   # instance id -> {node, surfaces, transform, still, static, skeleton, binds, morphs}
 var _lights := {}    # instance id -> Light3D
 var _scanned := false
+var _waiting := []   # MeshInstance3Ds not looked at yet
 # Objects holding still, by the child of the root they are under: the GPU side
 # describes a branch again only when something in it starts or stops moving.
 var _branches := {}   # branch id -> [branch id, version, instances]
@@ -115,6 +119,7 @@ func stop() -> void:
 	_glows.clear()
 	_lights.clear()
 	_scanned = false
+	_waiting.clear()
 	_branches.clear()
 	_changed_branches.clear()
 	_light_seen = []
@@ -144,7 +149,7 @@ func stats() -> Dictionary:
 	var held := 0
 	for branch: Array in _branches.values(): held += (branch[2] as Array).size()
 	result.merge({"traced_frames": _effect.traced_frames(), "objects": _objects.size(), "held": held, "branches": _branches.size(),
-		"lights": _lights.size(), "layers": _scene.layer_count()})
+		"waiting": _waiting.size(), "lights": _lights.size(), "layers": _scene.layer_count()})
 	return result
 
 func _process(_delta: float) -> void:
@@ -166,17 +171,25 @@ func _process(_delta: float) -> void:
 			_contract.undo()
 			_effect.enabled = false
 		return
+	if not _scanned:
+		_scanned = true
+		_scan(_root)
+	_read(read_time)
 	if not _contract.applied:
+		if not _waiting.is_empty(): return
 		if not sky is Color: _see_sky()
+		# What blends is lit by the raster still: by about as much as falls on it.
+		var light := _contract.saved_ambient(_environment, _sky_mean) if _environment != null else Color.BLACK
+		if is_instance_valid(_sun) and _sun.is_visible_in_tree(): light += _sun.light_color.srgb_to_linear() * _sun.light_energy * 0.5
+		_contract.blended_light = light
 		_contract.apply(_environment)
 		_contract.add_tree(_root)
+		for light_: Variant in _lights.values():
+			if is_instance_valid(light_): _contract.add_light(light_)
 		# The sun may live outside the traced tree: the raster must not light with it too.
 		if is_instance_valid(_sun): _contract.add_light(_sun)
 		_effect.reset_history()
 		_effect.enabled = true
-	if not _scanned:
-		_scanned = true
-		_scan(_root)
 	if _effect.take_overflow():
 		_effect.queue_reset(false)
 		_scene.clear()
@@ -186,6 +199,7 @@ func _process(_delta: float) -> void:
 		_changed_branches.clear()
 		_held_list += 1
 		_scan(_root)
+		_read(0.0)
 	_effect.submit.callv(_snapshot())
 
 # -- tracking -------------------------------------------------------------------
@@ -210,9 +224,24 @@ func _add(node: Variant) -> void:
 		_contract.add_light(node)
 		return
 	if node is GeometryInstance3D: _contract.add_geometry(node)
-	if not (node is MeshInstance3D) or _objects.has(id): return
-	var mi := node as MeshInstance3D
-	if mi.mesh == null or _skipped(mi): return
+	if node is MeshInstance3D and not _objects.has(id): _waiting.append(node)
+
+# Takes the waiting meshes in, for so many milliseconds (0: all of them).
+func _read(time: float) -> void:
+	var until := Time.get_ticks_usec() + time * 1000.0
+	var done := 0
+	while done < _waiting.size() and (time <= 0.0 or done == 0 or Time.get_ticks_usec() < until):
+		var node: Variant = _waiting[done]
+		done += 1
+		if is_instance_valid(node) and (node as Node).is_inside_tree(): _take(node)
+	_waiting = _waiting.slice(done)
+
+func _take(mi: MeshInstance3D) -> void:
+	var id := mi.get_instance_id()
+	if _objects.has(id) or mi.mesh == null or _skipped(mi): return
+	var mask := Effect.RAY_GEOMETRY
+	if mi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF: mask = Effect.RAY_SHADELESS
+	elif mi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY: mask = Effect.RAY_PROXY
 	var skeleton: Skeleton3D = null
 	if not mi.skeleton.is_empty(): skeleton = mi.get_node_or_null(mi.skeleton) as Skeleton3D
 	var binds := PtScene.skin_binds(mi, skeleton) if skeleton != null else []
@@ -237,7 +266,7 @@ func _add(node: Variant) -> void:
 			var area := 2.0 * (size.x * size.y + size.y * size.z + size.z * size.x)
 			if not _glows.has(id): _glows[id] = []
 			_glows[id].append([made, radiance, PtScene.glow_reach(radiance, area)])   # (as big as it is now)
-		surfaces.append([made, i, Effect.RAY_GLASS if Contract.is_glass(material) else Effect.RAY_GEOMETRY])
+		surfaces.append([made, i, Effect.RAY_GLASS if Contract.is_glass(material) else mask])
 		if not binds.is_empty() and not _scene.skin(made, mi.mesh, i, binds.size()): binds = []
 	if surfaces.is_empty(): return
 	_objects[id] = {"node": mi, "surfaces": surfaces, "branch": _branch(mi), "transform": Transform3D(), "still": 0, "held": false,

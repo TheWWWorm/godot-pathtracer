@@ -35,6 +35,7 @@ does anything that cannot be traced.
     tracer.quality = "medium"            # low, medium, high, ultra; "" leaves the values below alone
     tracer.resolution_scale = 2          # light one pixel of each 2 x 2 a frame
     tracer.glowing_lights = false        # before start(): emissive surfaces light by chance only (noisier, faster)
+    tracer.read_time = 6.0               # milliseconds a frame for reading new meshes, so that none stalls it long
     tracer.refresh_sky()                 # after changing the environment's sky
     tracer.reset_history()               # after a cut to somewhere else
 
@@ -46,6 +47,9 @@ does anything that cannot be traced.
 | The material meta `pt_glass` | Glass or water of that refractive index (1.5, 1.33); 0 is a flat pane. Its albedo colours what is behind it. Refraction switched on in a transparent material does the same |
 | The material meta `pt_native` | Its textures kept at their own size rather than resized to `layer_size`; the setup needs `sheets` |
 | An orthographic camera | Works as any other |
+| A mesh that casts no shadow | Seen by bounces and mirrors, but throws no traced shadow either; one for shadows only does the opposite |
+| Vertex colours used as albedo | Their mean, in what bounces and mirrors see |
+| Lit materials that blend (smoke, ghosts) | Drawn by the raster, in about the light of the sky and sun when tracing began |
 
 ## A game with its own rules
 
@@ -125,6 +129,8 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 - Following motion makes Godot compile its motion vector shaders the first time,
   a freeze of a second or so: switch tracing on behind a loading screen, or set
   `motion` to `false`.
+- Reading a mesh back from the card stalls the frame. Ask `PtScene.is_read` first
+  and put the others off, a few a frame; `pt_tracer.gd` does.
 - Glowing lamps cost a shadow ray wherever they reach. A scene full of them
   wants a low `glow_limit`.
 - In code every pixel runs, a trace call in each of several branches costs
