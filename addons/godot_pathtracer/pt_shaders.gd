@@ -336,6 +336,10 @@ layout(set = 1, binding = 15, rg16f) uniform writeonly image2D moment_out;
 #ifndef MATCH_FAR
 #define MATCH_FAR(d) max(0.12, 0.004 * (d))
 #endif
+// How far above a visible surface its rays begin: what is narrower than that is in the dark.
+#ifndef RAY_OFFSET
+#define RAY_OFFSET(d) (0.02 + (d) * 0.001)
+#endif
 #ifndef PT_REQUIRE_TAG
 #define PT_REQUIRE_TAG 0   // 1: only pixels the raster contract marked are traced
 #endif
@@ -1200,7 +1204,7 @@ void main() {
 		surface.normal = normal;
 		surface.position = world;
 		surface.distance = distance_to_eye;
-		origin = world + normal * (0.02 + distance_to_eye * 0.001 + frame.tuning.y);
+		origin = world + normal * (RAY_OFFSET(distance_to_eye) + frame.tuning.y);
 		mask = RAY_MATCH;
 	} else {
 		surface.slot = instance_slot(primary.instance);
@@ -1229,7 +1233,7 @@ void main() {
 		surface.normal = normal;
 		surface.distance = primary.distance;
 		surface.position = eye + view_direction * primary.distance;
-		origin = eye + view_direction * primary.distance + primary.normal * (0.02 + distance_to_eye * 0.001);
+		origin = eye + view_direction * primary.distance + primary.normal * (RAY_OFFSET(distance_to_eye));
 		mask = RAY_ALL;
 		pt_hook_surface(surface);
 		normal = surface.normal;

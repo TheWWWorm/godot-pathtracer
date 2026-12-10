@@ -108,6 +108,7 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `METAL_DIFFUSE` | 0.0 | Diffuse light a bare metal shows. A metal has none; 1.0 is how version 0.1 drew it |
 | `SPEC_ROLLOFF` | 0.0 | Above 0, highlights roll off instead of burning out. Version 0.1 had 1.5 |
 | `INDIRECT_CLAMP` | 1.5 | Brightest light one bounce path brings. Raising it keeps more light and more sparkles |
+| `RAY_OFFSET(d)` | 0.02 + 0.001 d | How far above a surface `d` metres away its rays begin, against surfaces that shadow themselves |
 | `MOVING_HISTORY` | 4.0 | Frames of light kept on something that moves |
 | `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
 | `PT_SEPARATE_SURFACES` | 0 | 1: light is never smoothed from one object to another, for flat cards that face alike |
