@@ -14,6 +14,8 @@ extends Node
 
 const Effect := preload("pt_effect.gd")
 const PtScene := preload("pt_scene.gd")
+# A bigger mesh that glows is rather a level with glowing parts: most of its triangles give nothing.
+const GLOW_TRIANGLES := 1024
 const Contract := preload("pt_contract.gd")
 const Quality := preload("pt_quality.gd")
 ## Frames an object must hold still before it joins its branch's held list.
@@ -30,6 +32,9 @@ var history := 24
 var resolution_scale := 1
 ## Smoothing steps (0: the raw light).
 var filter_passes := 4
+## For hooks given in the setup: frame.user[] and user_textures[].
+var user: Array[Vector4] = []
+var user_textures: Array[Texture2D] = []
 var view_flags := 0
 var light_size := 0.1
 ## Sky radiance for rays that escape (linear); null = the environment's sky, or its ambient.
@@ -37,6 +42,9 @@ var sky: Variant = null
 var reflections := 1.0
 ## Glowing surfaces light the scene as lamps do.
 var glowing_lights := true
+## How many do; any more light it by chance only, as bounces find them. Each
+## takes two places of the light budget.
+var glow_limit := 12
 ## pt_quality.gd level; "" = the values above.
 var quality := ""
 
@@ -149,6 +157,8 @@ func _process(_delta: float) -> void:
 		if not sky is Color: _sky_image = PtScene.sky_image(_environment)
 		_contract.apply(_environment)
 		_contract.add_tree(_root)
+		# The sun may live outside the traced tree: the raster must not light with it too.
+		if is_instance_valid(_sun): _contract.add_light(_sun)
 		_effect.reset_history()
 		_effect.enabled = true
 	if not _scanned:
@@ -203,7 +213,10 @@ func _add(node: Variant) -> void:
 		if dynamic: key += ":%d" % id
 		var look := PtScene.look_of(material)
 		var radiance := _radiance(look)
-		look["gives_light"] = glowing_lights and radiance.get_luminance() > 0.05
+		# The surface is then dark to rays that find it by chance, so this must
+		# hold for every object that shares it: those lit the other way get their own.
+		look["gives_light"] = glowing_lights and radiance.get_luminance() > 0.05 and _glow_count() < glow_limit and _triangles(mi.mesh, i) <= GLOW_TRIANGLES
+		if look.gives_light: key += ":glows"
 		var made := _scene.surface(key, mi.mesh, i, look, dynamic)
 		if made < 0: continue
 		if look.gives_light:
@@ -217,6 +230,16 @@ func _add(node: Variant) -> void:
 	_objects[id] = {"node": mi, "surfaces": surfaces, "branch": _branch(mi), "transform": Transform3D(), "still": 0, "held": false,
 		"skeleton": skeleton if not binds.is_empty() else null, "binds": binds, "pose": PackedByteArray(),
 		"morphs": PackedFloat32Array() if morphs and binds.is_empty() else null}
+
+func _glow_count() -> int:
+	var count := 0
+	for glows: Array in _glows.values(): count += glows.size()
+	return count
+
+static func _triangles(mesh: Mesh, surface: int) -> int:
+	if not mesh is ArrayMesh: return 0   # Godot's own shapes are small
+	var corners := (mesh as ArrayMesh).surface_get_array_index_len(surface)
+	return (corners if corners > 0 else (mesh as ArrayMesh).surface_get_array_len(surface)) / 3
 
 ## The mean light a look gives off.
 static func _radiance(look: Dictionary) -> Color:
@@ -344,6 +367,7 @@ func _frame() -> Dictionary:
 		"tuning": Vector4(1.0, 0.0, 0.5, _sun.light_specular if sun_on else 0.0),
 		"sky_top": Vector4(ambient.r, ambient.g, ambient.b, reflections),
 		"sky_horizon": Vector4(ambient.r, ambient.g, ambient.b, 1.0),
-		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale, "filter_passes": filter_passes, "sky_image": _sky_image}
+		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale, "filter_passes": filter_passes, "sky_image": _sky_image,
+		"user": user, "textures": user_textures}
 	if quality != "": values.merge(Quality.values(quality), true)
 	return values

@@ -21,7 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # name, arguments for the lab
 CHECKS = [
     ("pictures", ["--check"]),
-    ("features", ["--features"]),
+    ("quality", ["--features"]),
+    ("features", ["res://lab/gallery.tscn", "--features"]),
     ("budget", ["--budget"]),
     ("fallback prepare", ["--fail=prepare"]),
     ("fallback resize", ["--fail=resize"]),
@@ -31,11 +32,14 @@ CHECKS = [
 HARMLESS = re.compile(r"OpTypeAccelerationStructureKHR|Unreferenced static string")
 
 
-def run(godot, gpu, arguments, seconds=300):
+def run(godot, gpu, arguments, seconds=300, frames=0):
     command = [godot, "--path", str(ROOT), "--fixed-fps", "60"]
+    if frames:
+        command += ["--quit-after", str(frames)]
     if gpu is not None:
         command += ["--gpu-index", str(gpu)]
-    command += ["--"] + arguments
+    command += [a for a in arguments if a.startswith("res://")]
+    command += ["--"] + [a for a in arguments if not a.startswith("res://")]
     try:
         done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=seconds)
         return done.returncode, done.stdout + done.stderr
@@ -56,7 +60,7 @@ def check(godot, gpu, options):
         if options.only and not any(word in label for word in options.only.split(",")):
             continue
         started = time.time()
-        extra = ["--update"] if options.update and arguments in (["--check"], ["--features"]) else []
+        extra = ["--update"] if options.update and arguments == ["--check"] else []
         code, output = run(godot, gpu, arguments + extra)
         _, name = card(output)
         if not shown:
@@ -89,7 +93,7 @@ def main():
     failures = 0
     if options.all_gpus:
         for index in range(8):
-            code, output = run(options.godot, index, ["--nothing"], 60)
+            code, output = run(options.godot, index, [], 60, 3)
             found, _ = card(output)
             if found != index:
                 break

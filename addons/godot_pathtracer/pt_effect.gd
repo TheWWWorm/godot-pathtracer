@@ -961,10 +961,12 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	if frame.has("glows"):
 		# A copy: the packet's own must stay as it came.
 		lights = lights.duplicate()
-		if lights.size() > light_limit * LIGHT_FLOATS: lights.resize(light_limit * LIGHT_FLOATS)
+		# They come first: one without a record gives no light at all.
 		var glowing := _glow_records(frame.glows)
-		var room := (light_limit * LIGHT_FLOATS - lights.size()) / (2 * LIGHT_FLOATS) * 2 * LIGHT_FLOATS
+		var room := light_limit / 2 * 2 * LIGHT_FLOATS
 		if glowing.size() > room: glowing.resize(room)
+		room = light_limit * LIGHT_FLOATS - glowing.size()
+		if lights.size() > room: lights.resize(room)
 		lights.append_array(glowing)
 	var light_count := mini(lights.size() / LIGHT_FLOATS, light_limit)
 	if light_count > 0: _rd.buffer_update(_light_buffer, 0, light_count * LIGHT_FLOATS * 4, lights.to_byte_array())

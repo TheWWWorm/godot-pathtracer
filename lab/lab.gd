@@ -61,7 +61,7 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	if _driven: return
 	# The checks need one picture: their scene moves for a second, then holds.
-	_time = minf(_time + delta, 1.0) if _check or _budget or _features or _fail != "" else _time + delta
+	_time = minf(_time + delta, 1.0) if _check or _budget or _features or _ab != "" or _fail != "" else _time + delta
 	_box.position.x = -0.6 + 0.8 * sin(_time * 1.5)
 	_skeleton.set_bone_pose_rotation(1, Quaternion(Vector3.FORWARD, 0.8 * sin(_time * 1.2)))
 	_blob.set_blend_shape_value(0, 0.5 + 0.5 * sin(_time * 2.0))
@@ -135,14 +135,21 @@ func _run_checks() -> void:
 func _run_ab() -> void:
 	var best := [1e9, 1e9]
 	var noise := [0.0, 0.0]
-	var goal: Image
+	await _frames(90)
+	_tracer.start(self, _camera, _environment, _sun)
+	await _traced(10)
+	_tracer.filter_passes = 0
+	_tracer.view_flags = Effect.VIEW_LIGHT
+	var goal := await _converged("goal_ab")
+	_tracer.stop()
+	_tracer.filter_passes = 4
+	_tracer.view_flags = 0
 	for turn in 8:
 		_tracer.start(self, _camera, _environment, _sun, {"defines": "" if turn % 2 == 0 else "#define " + _ab.replace(":", " ")})
 		if not await _traced(40): break
 		best[turn % 2] = minf(best[turn % 2], await _gpu_time())
 		_tracer.filter_passes = 0
 		_tracer.view_flags = Effect.VIEW_LIGHT
-		if goal == null: goal = await _converged("goal_ab")
 		_tracer.reset_history()
 		await _traced(24)
 		noise[turn % 2] += _error(goal, await _shot("ab%d" % (turn % 2))) / 4.0

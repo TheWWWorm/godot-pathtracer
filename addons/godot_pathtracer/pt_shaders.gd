@@ -362,6 +362,9 @@ layout(set = 1, binding = 15, r16f) uniform writeonly image2D moment_out;
 #ifndef INDIRECT_CLAMP
 #define INDIRECT_CLAMP 1.5   // firefly clamp of one bounce path
 #endif
+#ifndef METAL_DIFFUSE
+#define METAL_DIFFUSE 0.0   // the diffuse light a bare metal still shows (none, in truth)
+#endif
 #ifndef MIRROR_HISTORY
 #define MIRROR_HISTORY 4.0
 #endif
@@ -383,7 +386,7 @@ struct PtSurface {
 	uint instance_byte;     // what the game gave this instance
 	vec2 uv;
 	vec3 emission;          // its traced glow, which the composite leaves unlit
-	float tag;              // the game's word to pt_hook_composite (1 traced, 0 fallback)
+	float tag;              // the game's word to pt_hook_composite (as it comes: 1 traced, 0 fallback, 2 glass)
 	bool fallback;          // not in the traced scene: lit from the raster's position and normal
 	float roughness;        // of its reflections
 	float f0;
@@ -435,7 +438,7 @@ float pt_hook_history(PtSurface s, float history);
 
 // The sky's picture, laid out as Godot's environment_bake_panorama does.
 vec3 sky_at(vec3 d, float lod) {
-	return textureLod(sky_picture, vec2(atan(d.x, -d.z) * 0.15915494 + 0.5, acos(clamp(d.y, -1.0, 1.0)) * 0.31830989), lod).rgb;
+	return textureLod(sky_picture, vec2(atan(-d.x, -d.z) * 0.15915494, acos(clamp(d.y, -1.0, 1.0)) * 0.31830989), lod).rgb;
 }
 
 // What a bounce ray that escapes brings back: the sky's picture where there is
@@ -705,6 +708,13 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 	if (total <= 0.0 || chosen_weight <= 0.0) return vec3(0.0);
 	vec4 place = lights[chosen * 4u], colour = lights[chosen * 4u + 1u];
 	vec4 spot = lights[chosen * 4u + 2u], extra = lights[chosen * 4u + 3u];
+	// Towards a point of it, what arrives from there, and the shadow ray's
+	// length and mask. (One shadow ray for every kind of light, below: each
+	// place a shader traces from costs time, taken or not.)
+	vec3 direction, received;
+	float n_dot_l, open;
+	uint shadow_mask = mask;
+	bool shines = false;
 	if (is_glow(spot)) {
 		// A point of one of its triangles, picked by area.
 		uint first = slots[uint(spot.x)].geometry.x;
@@ -727,52 +737,53 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 		vec3 target = turned * (pa + ab * a + ac * b) + vec3(row0.w, row1.w, row2.w);
 		vec3 to = target - p;
 		float d = length(to);
-		vec3 direction = to / max(d, 1e-4);
-		float n_dot_l = dot(n, direction);
+		direction = to / max(d, 1e-4);
+		n_dot_l = dot(n, direction);
 		float out_cos = abs(dot(facing, direction)) / world_area;
 		if (n_dot_l <= 0.0 || out_cos <= 1e-4) return vec3(0.0);
-		if (mask != 0u && occluded(p, direction, max(d * 0.999 - 0.005, 0.005), mask)) return vec3(0.0);
+		open = max(d * 0.999 - 0.005, 0.005);
 		Slot look = slots[uint(spot.x)];
 		vec2 uv = corner_uvs[c] * (1.0 - a - b) + corner_uvs[c + 1u] * a + corner_uvs[c + 2u] * b;
 		vec3 radiance = surface_emission(look, uv * look.uv.xy + look.uv.zw, 2.0);
 		// spot.z is its area in world metres for its transform's mean scale; the
 		// triangle's own area over its share of the pick is exact for any.
 		float area = extra.x * world_area / local_area;
-		vec3 received = radiance * area * out_cos * reach_window(d, colour.w + place.w) / (3.14159265 * max(d * d, 0.01)) * total / chosen_weight;
-		return pt_hook_lamps(received, total) * pt_hook_cosine(n_dot_l);
-	}
-	if (is_rect(spot)) {
+		received = radiance * area * out_cos * reach_window(d, colour.w + place.w) / (3.14159265 * max(d * d, 0.01));
+	} else if (is_rect(spot)) {
 		vec3 target = place.xyz + spot.xyz * (random(state) * 2.0 - 1.0) + extra.xyz * (random(state) * 2.0 - 1.0);
 		vec3 to = target - p;
 		float d = length(to);
-		vec3 direction = to / max(d, 1e-4);
-		float n_dot_l = dot(n, direction);
+		direction = to / max(d, 1e-4);
+		n_dot_l = dot(n, direction);
 		vec3 qn = normalize(cross(spot.xyz, extra.xyz));
 		float out_cos = dot(qn, -direction);
 		if (n_dot_l <= 0.0 || out_cos <= 0.0) return vec3(0.0);
-		if (mask != 0u && occluded(p, direction, max(d - 0.08, 0.01), mask)) return vec3(0.0);
+		open = max(d - 0.08, 0.01);
 		float area = 4.0 * length(spot.xyz) * length(extra.xyz);
-		vec3 received = colour.rgb * area * out_cos * reach_window(d, colour.w) / (3.14159265 * max(d * d, 0.04)) * total / chosen_weight;
-		return pt_hook_lamps(received, total) * pt_hook_cosine(n_dot_l);
+		received = colour.rgb * area * out_cos * reach_window(d, colour.w) / (3.14159265 * max(d * d, 0.04));
+	} else {
+		vec3 jitter = vec3(random(state), random(state), random(state)) * 2.0 - 1.0;
+		vec3 target = place.xyz + jitter * LAMP_JITTER(place.w);
+		vec3 to = target - p;
+		float d = length(to);
+		direction = to / max(d, 1e-4);
+		n_dot_l = dot(n, direction);
+		if (n_dot_l <= 0.0) return vec3(0.0);
+		// Shadow rays stop short of the light by its clearance: a glow light
+		// placed in or just above its own object (a pickup, a terminal, a lamp
+		// head) is not shadowed by that object.
+		if (extra.z < 0.0) shadow_mask &= ~(RAY_OWN_PROXY | RAY_OWN_GEOMETRY);
+		open = max(d - max(place.w, abs(extra.z)), 0.01);
+		received = colour.rgb * pt_hook_falloff(chosen, d) * spot_cone(spot, extra, -direction);
+		shines = true;
 	}
-	vec3 jitter = vec3(random(state), random(state), random(state)) * 2.0 - 1.0;
-	vec3 target = place.xyz + jitter * LAMP_JITTER(place.w);
-	vec3 to = target - p;
-	float d = length(to);
-	vec3 direction = to / max(d, 1e-4);
-	float n_dot_l = dot(n, direction);
-	if (n_dot_l <= 0.0) return vec3(0.0);
-	// Shadow rays stop short of the light by its clearance: a glow light
-	// placed in or just above its own object (a pickup, a terminal, a lamp
-	// head) is not shadowed by that object.
-	uint shadow_mask = extra.z < 0.0 ? (mask & ~(RAY_OWN_PROXY | RAY_OWN_GEOMETRY)) : mask;
-	if (shadow_mask != 0u && occluded(p, direction, max(d - max(place.w, abs(extra.z)), 0.01), shadow_mask)) return vec3(0.0);
-	vec3 received = pt_hook_lamps(colour.rgb * pt_hook_falloff(chosen, d) * spot_cone(spot, extra, -direction) * total / chosen_weight, total);
+	if (shadow_mask != 0u && occluded(p, direction, open, shadow_mask)) return vec3(0.0);
+	received = pt_hook_lamps(received * total / chosen_weight, total);
 	// The viewer's own omni lights light the hero but draw no highlight.
 	bool own_fill = extra.z < 0.0 && spot.w < -1.5;
 	// Mirrors (below SPHERE_ROUGHNESS) show the light's sphere through reflection rays and keep a softer
 	// highlight here, so a mirror and the rough surface around it agree.
-	if (roughness > 0.0 && !own_fill) specular = received * specular_ggx(n, v, direction, max(roughness, SPHERE_ROUGHNESS), f0) * max(extra.w, 0.0);
+	if (shines && roughness > 0.0 && !own_fill) specular = received * specular_ggx(n, v, direction, max(roughness, SPHERE_ROUGHNESS), f0) * max(extra.w, 0.0);
 	return received * pt_hook_cosine(n_dot_l);
 }
 
@@ -799,6 +810,11 @@ vec3 light_spheres(vec3 o, vec3 d, float t_max) {
 }
 
 // A hit's normal, bent by its normal map where it has one.
+// A texel as its file holds it: the layers decode sRGB.
+vec3 undecoded(vec3 c) {
+	return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
 vec3 mapped_normal(inout Payload hit, Slot look) {
 	if (look.more.y == NO_TEXTURE) return hit.normal;
 	vec3 a, b, c;
@@ -812,13 +828,13 @@ vec3 mapped_normal(inout Payload hit, Slot look) {
 	vec3 t = normalize((ab * uc.y - ac * ub.y) / turn);
 	vec3 bt = normalize((ac * ub.x - ab * uc.x) / turn);
 	// The layers decode sRGB and a normal map is not: encode it back. Godot's have green up, against V.
-	vec3 m = pow(sample_layer(look.more.y, hit.uv, 1.0, look.geometry.z).rgb, vec3(1.0 / 2.2)) * 2.0 - 1.0;
+	vec3 m = undecoded(sample_layer(look.more.y, hit.uv, 1.0, look.geometry.z).rgb) * 2.0 - 1.0;
 	return normalize(hit.normal * max(m.z, 0.1) + t * m.x - bt * m.y);
 }
 
 // The light leaving a hit towards the ray that found it: its emission, and its
-// albedo times the sun, one lamp and the sky's flat light.
-vec3 hit_light(inout Payload hit, vec3 o, vec3 d, inout uint state) {
+// albedo times the sun, one lamp and the sky's flat light (open: the share of it that gets there).
+vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, inout uint state) {
 	Slot look = slots[instance_slot(hit.instance)];
 	PtHit h;
 	h.slot = instance_slot(hit.instance);
@@ -832,7 +848,7 @@ vec3 hit_light(inout Payload hit, vec3 o, vec3 d, inout uint state) {
 	h.emission = surface_emission(look, hit.uv, 1.0);
 	pt_hook_hit(h);
 	vec3 q = h.position + hit.normal * 0.03;
-	vec3 incoming = frame.ambient.rgb * frame.tuning.x * 0.6;
+	vec3 incoming = frame.ambient.rgb * frame.tuning.x * open;
 	float nl = dot(h.normal, frame.sun_direction.xyz);
 	if (nl > 0.0 && frame.sun_color.w > 0.5 && !occluded(q, frame.sun_direction.xyz, 200.0, RAY_SUN)) incoming += pt_hook_sun(nl, h.slot);
 	float level;
@@ -841,13 +857,40 @@ vec3 hit_light(inout Payload hit, vec3 o, vec3 d, inout uint state) {
 	return h.emission + h.albedo * incoming;
 }
 
+// The same, what is around lighting it too.
+vec3 hit_light_lit(inout Payload hit, vec3 o, vec3 d, inout uint state) {
+	Slot look = slots[instance_slot(hit.instance)];
+	vec3 albedo = look.tint.rgb * surface_albedo(look, hit.uv, 1.0).rgb;
+	vec3 q = o + d * hit.distance + hit.normal * 0.03, n = hit.normal;
+	vec3 light = hit_light(hit, o, d, 0.0, state);
+	vec3 t, b;
+	basis(n, t, b);
+	float r = sqrt(random(state)), phi = 6.2831853 * random(state);
+	vec3 away = normalize(t * r * cos(phi) + b * r * sin(phi) + n * sqrt(max(0.0, 1.0 - r * r)));
+	Payload next = closest(q, away, BOUNCE_REACH, RAY_ALL, gl_RayFlagsNoneEXT, false);
+	if (next.found == 0u) return light + albedo * pt_hook_sky(away, false);
+	vec3 brought = hit_light(next, q, away, frame.ambient.w, state);
+	float peak = dot(brought, vec3(0.3, 0.6, 0.1));
+	if (peak > INDIRECT_CLAMP) brought *= INDIRECT_CLAMP / peak;
+	return light + albedo * brought;
+}
+
 // What a reflection ray brings back: lamps it passes, then the light of the surface it hits; the sky
 // if it escapes. Characters' proxies are left out: ellipsoids would read as blobs in a mirror.
-vec3 reflection(vec3 o, vec3 d, inout uint state, bool spheres) {
+vec3 reflection(vec3 o, vec3 d, inout uint state, bool spheres, float open) {
 	Payload hit = closest(o, d, 60.0, RAY_MATCH | RAY_GLOW, gl_RayFlagsNoneEXT, false);
 	vec3 sum = spheres ? light_spheres(o, d, hit.found != 0u ? hit.distance : 60.0) : vec3(0.0);
 	if (hit.found == 0u) return sum + pt_hook_sky(d, true);
-	return sum + hit_light(hit, o, d, state);
+	return sum + hit_light(hit, o, d, open, state);
+}
+
+// The same, with the light its surroundings cast on it: what stands behind
+// glass has to look as it does beside it. One ray more.
+vec3 reflection_lit(vec3 o, vec3 d, inout uint state) {
+	Payload hit = closest(o, d, 60.0, RAY_MATCH | RAY_GLOW, gl_RayFlagsNoneEXT, false);
+	vec3 sum = light_spheres(o, d, hit.found != 0u ? hit.distance : 60.0);
+	if (hit.found == 0u) return sum + pt_hook_sky(d, true);
+	return sum + hit_light_lit(hit, o, d, state);
 }
 
 // Glass or water seen at p (normal towards the viewer): what it mirrors, and
@@ -863,19 +906,19 @@ vec3 glass(vec3 p, vec3 direction, vec3 n, Slot look, float roughness, float f0,
 	}
 	float index = max(look.tint.a, 1.0);
 	float share = fresnel(vec3(f0), dot(-direction, n)).r;
-	vec3 sum = share * reflection(p + n * 0.005, reflect(direction, n), state, true);
+	vec3 sum = share * reflection(p + n * 0.005, reflect(direction, n), state, true, 0.6);
 	vec3 through = vec3(1.0 - share);
 	vec3 o = p - n * 0.005;
-	if ((look.geometry.z & SLOT_THIN) != 0u) return sum + through * look.tint.rgb * reflection(o, direction, state, true);
+	if ((look.geometry.z & SLOT_THIN) != 0u) return sum + through * look.tint.rgb * reflection_lit(o, direction, state);
 	vec3 d = refract(direction, n, 1.0 / index);
 	for (int i = 0; i < 4; i++) {
 		Payload hit = closest(o, d, 60.0, RAY_MATCH | RAY_GLASS, gl_RayFlagsNoneEXT, false);
 		if (hit.found == 0u) return sum + through * pt_hook_sky(d, true);
 		through *= pow(max(look.tint.rgb, vec3(1e-4)), vec3(hit.distance));
-		if ((slots[instance_slot(hit.instance)].geometry.z & SLOT_GLASS) == 0u) return sum + through * hit_light(hit, o, d, state);
+		if ((slots[instance_slot(hit.instance)].geometry.z & SLOT_GLASS) == 0u) return sum + through * hit_light_lit(hit, o, d, state);
 		vec3 q = o + d * hit.distance;
 		vec3 leaving = refract(d, hit.normal, index);
-		if (dot(leaving, leaving) > 0.0) return sum + through * reflection(q - hit.normal * 0.005, leaving, state, true);
+		if (dot(leaving, leaving) > 0.0) return sum + through * reflection_lit(q - hit.normal * 0.005, leaving, state);
 		d = reflect(d, hit.normal);   // mirrored inside
 		o = q + hit.normal * 0.005;
 	}
@@ -1086,13 +1129,13 @@ void main() {
 		surface.instance_byte = instance_byte(primary.instance);
 		surface.uv = primary.uv;
 		surface.emission = surface_emission(look, primary.uv, 0.0);
-		surface.tag = 1.0;
+		surface.tag = (look.geometry.z & SLOT_GLASS) != 0u ? 2.0 : 1.0;
 		surface.roughness = float(look.geometry.z >> 24u) / 255.0;
 		surface.f0 = float((look.geometry.z >> 12u) & 255u) / 255.0;
 		surface.metal = float((look.geometry.z >> 21u) & 7u) / 7.0;
 		if (look.more.x != NO_TEXTURE) {
 			// The layers decode sRGB and these are no colours: encode them back.
-			vec2 finish = pow(sample_layer(look.more.x, primary.uv, 0.0, look.geometry.z).gb, vec2(1.0 / 2.2));
+			vec2 finish = undecoded(sample_layer(look.more.x, primary.uv, 0.0, look.geometry.z).rgb).gb;
 			surface.roughness = clamp(surface.roughness * finish.x, 0.02, 1.0);
 			surface.metal *= finish.y;
 		}
@@ -1186,7 +1229,7 @@ void main() {
 			if (nl > 0.0 && dot(surface.geometric_normal, l) > 0.0) {
 				vec3 tint = mix(vec3(f0), albedo_seen, metal);
 				// (lamp spheres for true mirrors only: a streak ray finds them too rarely to pay the loop)
-				vec3 seen = reflection(origin, l, state, roughness < SPHERE_ROUGHNESS);
+				vec3 seen = reflection(origin, l, state, roughness < SPHERE_ROUGHNESS, 0.6);
 				// Glossy rays find small bright emitters (lamp heads) only now and then: clamp those
 				// sparkles, harder the rougher the surface (light samples give its highlights).
 				// (streaks: a low cap and a long history smooth them into smears rather than sparkles)
@@ -1256,6 +1299,7 @@ void main() {
 	gathered.lamps /= float(samples);
 	gathered.indirect /= float(samples);
 	if (!seen_through) lighting += pt_hook_lighting(surface, gathered);
+	lighting *= mix(1.0, METAL_DIFFUSE, metal);
 	// Specular does not take the albedo: it has its own image, added after the relight.
 	vec3 spec_now = (specular * mix(vec3(1.0), albedo_seen, metal) + reflected * frame.sky_top.w) / float(samples);
 	spec_now += pt_hook_shine(surface, origin, mask, state);
@@ -1329,7 +1373,9 @@ void main() {
 		imageStore(sun_out, cell, vec4(0.0, 0.0, effect_now, 1.0));
 	}
 	// Reflections move with the view (parallax), so their history is short; it is cut with the light's.
-	float spec_history = min(min(spec_sum.a, history) + 1.0, roughness < 0.1 ? MIRROR_HISTORY : (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY));
+	// What is seen through glass moves otherwise than the glass does.
+	bool steady = seen_through && length((before - uv) * vec2(size)) < 0.25;
+	float spec_history = min(min(spec_sum.a, history) + 1.0, seen_through ? (steady ? SPEC_HISTORY : MIRROR_HISTORY) : (roughness < 0.1 ? MIRROR_HISTORY : (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY)));
 	imageStore(spec_out, cell, vec4(mix(spec_sum.rgb, spec_now, 1.0 / spec_history), spec_history));
 	// Skinned characters (fallback pixels) move under their light: a short history, so their lighting
 	// keeps up with them instead of trailing.
@@ -1466,7 +1512,7 @@ layout(set = 1, binding = 5, rgba16f) uniform readonly image2D specular;
 #define SPEC_BLUR_Y 1
 #endif
 #ifndef SPEC_ROLLOFF
-#define SPEC_ROLLOFF 1.5   // highlights roll off instead of burning out; 0 = off
+#define SPEC_ROLLOFF 0.0   // above 0, highlights roll off instead of burning out
 #endif
 
 // Godot's exponential depth fog (scene_forward_clustered: fog_process).
@@ -1557,8 +1603,8 @@ void main() {
 			}
 		}
 		if (spec_total > 0.0) spec /= spec_total;
-		spec /= 1.0 + dot(spec, vec3(0.3, 0.6, 0.1)) * SPEC_ROLLOFF;
 		vec4 primary = imageLoad(primary_surface, pixel);
+		if (primary.a != 2.0) spec /= 1.0 + dot(spec, vec3(0.3, 0.6, 0.1)) * SPEC_ROLLOFF;
 		c.rgb = pt_hook_composite(PtPixel(pixel, c.rgb, primary.rgb, primary.a, filtered, spec, g.xyz, g.w));
 	}
 	imageStore(color, pixel, c);
