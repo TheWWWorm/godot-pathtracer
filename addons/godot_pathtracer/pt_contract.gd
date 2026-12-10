@@ -9,13 +9,17 @@ extends RefCounted
 ## A game's own lit shaders must do the same: ALBEDO + EMISSION, ROUGHNESS 0,
 ## SPECULAR 0 while the contract holds.
 ##
-## Screen-space effects that darken or light the raster (SSAO, SSIL, SDFGI,
-## SSR) would land in the albedo, so they are off too.
+## Effects that darken or light the raster (SSAO, SSIL, SDFGI, SSR, volumetric
+## fog) would land in the albedo, so they are off too. LightmapGI and VoxelGI
+## would as well: a game that has them must switch them off itself.
 ##
 ## Glass and water (a material with the meta "pt_glass", its refractive index,
 ## or refraction enabled) are drawn opaque and black, for the tracer to fill in.
 ## Anything else blended draws after the tracer and gets the white ambient; give
 ## it lights of its own through keep_layers, or a shader of its own.
+##
+## One contract at a time for an environment and its materials. Materials and
+## lights made by duplicate() meanwhile are put right along with their originals.
 ##
 ## undo() puts everything back. saved_* give the authored values meanwhile.
 ##
@@ -24,11 +28,12 @@ extends RefCounted
 var applied := false
 ## Visual layers the lights still light (blended things with light of their own).
 var keep_layers := 0
-const SCREEN_EFFECTS: Array[StringName] = [&"ssao_enabled", &"ssil_enabled", &"sdfgi_enabled", &"ssr_enabled"]
+const SCREEN_EFFECTS: Array[StringName] = [&"ssao_enabled", &"ssil_enabled", &"sdfgi_enabled", &"ssr_enabled", &"volumetric_fog_enabled"]
 var _environment: Environment
 var _saved := {}
 var _lights := {}      # instance id -> Light3D
-var _materials := []
+var _materials := {}   # instance id -> WeakRef: those freed meanwhile need not stay for this
+var _materials_sweep := 256
 
 func apply(environment: Environment) -> void:
 	if applied: return
@@ -62,9 +67,9 @@ func undo() -> void:
 	for light: Variant in _lights.values():
 		if is_instance_valid(light): _restore(light)
 	_lights.clear()
-	for material: Variant in _materials:
-		if not is_instance_valid(material): continue
-		var base := material as BaseMaterial3D
+	for held: WeakRef in _materials.values():
+		var base := held.get_ref() as BaseMaterial3D
+		if base == null or not base.has_meta("pt_tagged"): continue
 		var finish: Array = base.get_meta("pt_tagged")
 		base.roughness = finish[0]
 		base.metallic = finish[1]
@@ -75,13 +80,23 @@ func undo() -> void:
 		base.albedo_color = glass[0]
 		base.transparency = glass[1]
 		base.refraction_enabled = glass[2]
+		if glass.size() > 3 and glass[3]: base.remove_meta("pt_glass")
 		base.remove_meta("pt_glass_look")
 	_materials.clear()
 
-## The environment as authored.
-func saved_ambient(environment: Environment) -> Color:
+## The ambient light as authored (linear), as Godot would work it out. sky_mean:
+## the mean radiance of the environment's sky, where that gives the ambient
+## (a Color; without it the ambient colour stands in).
+func saved_ambient(environment: Environment, sky_mean: Variant = null) -> Color:
 	var colour: Color = _saved.get("color", environment.ambient_light_color)
-	return colour.srgb_to_linear() * float(_saved.get("energy", environment.ambient_light_energy))
+	colour = colour.srgb_to_linear() * float(_saved.get("energy", environment.ambient_light_energy))
+	var source: int = _saved.get("source", environment.ambient_light_source)
+	if source == Environment.AMBIENT_SOURCE_DISABLED: return Color.BLACK
+	if source == Environment.AMBIENT_SOURCE_COLOR: return colour
+	if environment.background_mode == Environment.BG_SKY and environment.sky != null or source == Environment.AMBIENT_SOURCE_SKY:
+		return colour.lerp(sky_mean, environment.ambient_light_sky_contribution) if sky_mean is Color else colour
+	var behind := environment.background_color if environment.background_mode == Environment.BG_COLOR else RenderingServer.get_default_clear_color()
+	return behind.srgb_to_linear() * environment.background_energy_multiplier
 
 func saved_fog(environment: Environment) -> bool:
 	return bool(_saved.get("fog", environment.fog_enabled))
@@ -91,11 +106,12 @@ static func saved_shadow(light: Light3D) -> bool:
 	return light.get_meta("pt_saved")[1] if light.has_meta("pt_saved") else light.shadow_enabled
 
 func add_light(light: Light3D) -> void:
-	if not applied or light.has_meta("pt_saved"): return
+	if not applied or _lights.has(light.get_instance_id()): return
 	if _lights.size() > 256:
 		for id: int in _lights.keys():
 			if not is_instance_valid(_lights[id]): _lights.erase(id)
-	light.set_meta("pt_saved", [light.light_cull_mask, light.shadow_enabled])
+	# (a duplicate of a silenced light brings what that one saved)
+	if not light.has_meta("pt_saved"): light.set_meta("pt_saved", [light.light_cull_mask, light.shadow_enabled])
 	light.light_cull_mask = int(light.get_meta("pt_saved")[0]) & keep_layers
 	light.shadow_enabled = false
 	_lights[light.get_instance_id()] = light
@@ -130,17 +146,28 @@ static func is_glass(base: BaseMaterial3D) -> bool:
 ## Lit opaque, cutout or glass StandardMaterial3Ds only.
 func add_material(material: Material) -> void:
 	var base := material as BaseMaterial3D
-	if not applied or base == null or base.has_meta("pt_tagged"): return
+	if not applied or base == null or _materials.has(base.get_instance_id()): return
+	if base.has_meta("pt_tagged"):
+		_hold(base)   # a duplicate of one of ours, or left so by one that is gone
+		return
 	if base.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED: return
 	if is_glass(base):
-		if not base.has_meta("pt_glass"): base.set_meta("pt_glass", 1.5)
-		base.set_meta("pt_glass_look", [base.albedo_color, base.transparency, base.refraction_enabled])
+		var own := not base.has_meta("pt_glass")
+		if own: base.set_meta("pt_glass", 1.5)
+		base.set_meta("pt_glass_look", [base.albedo_color, base.transparency, base.refraction_enabled, own])
 		base.refraction_enabled = false
 		base.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
 		base.albedo_color = Color.BLACK
 	elif base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED and base.transparency != BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR: return
 	base.set_meta("pt_tagged", [base.roughness, base.metallic, base.metallic_specular])
-	_materials.append(base)
+	_hold(base)
 	base.roughness = 0.0
 	base.metallic = 0.0
 	base.metallic_specular = 0.0
+
+func _hold(base: BaseMaterial3D) -> void:
+	if _materials.size() >= _materials_sweep:
+		for id: int in _materials.keys():
+			if (_materials[id] as WeakRef).get_ref() == null: _materials.erase(id)
+		_materials_sweep = maxi(256, _materials.size() * 2)
+	_materials[base.get_instance_id()] = weakref(base)

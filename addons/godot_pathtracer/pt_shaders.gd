@@ -843,7 +843,9 @@ vec3 mapped_normal(inout Payload hit, Slot look) {
 	vec3 bt = normalize((ac * ub.x - ab * uc.x) / turn);
 	// The layers decode sRGB and a normal map is not: encode it back. Godot's have green up, against V.
 	vec3 m = undecoded(sample_layer(look.more.y, hit.uv, 1.0, look.geometry.z).rgb) * 2.0 - 1.0;
-	return normalize(hit.normal * max(m.z, 0.1) + t * m.x - bt * m.y);
+	// Compressed normal maps hold no blue.
+	m.z = sqrt(max(1.0 - dot(m.xy, m.xy), 0.01));
+	return normalize(hit.normal * m.z + t * m.x - bt * m.y);
 }
 
 // The light leaving a hit towards the ray that found it: its emission, and its
@@ -1186,7 +1188,8 @@ void main() {
 			surface.metal *= finish.y;
 		}
 		surface.sheen_roughness = surface.roughness;
-		surface.sheen_f0 = surface.f0;
+		// A bare metal's highlights are as strong as its mirror (its colour comes after).
+		surface.sheen_f0 = mix(surface.f0, 1.0, surface.metal * (1.0 - METAL_DIFFUSE));
 		// A smoothed vertex normal can face away from the camera near a
 		// silhouette: mirror it to the side the surface faces.
 		surface.geometric_normal = primary.normal;
@@ -1354,7 +1357,8 @@ void main() {
 	gathered.lamps /= float(samples);
 	gathered.indirect /= float(samples);
 	if (!seen_through) lighting += pt_hook_lighting(surface, gathered);
-	lighting *= mix(1.0, METAL_DIFFUSE, metal);
+	// A metal too rough for a reflection ray mirrors about what falls on it: that light, in its colour.
+	if (reflects) lighting *= mix(1.0, METAL_DIFFUSE, metal);
 	// Specular does not take the albedo: it has its own image, added after the relight.
 	vec3 spec_now = (specular * mix(vec3(1.0), albedo_seen, metal) + reflected * frame.sky_top.w) / float(samples);
 	spec_now += pt_hook_shine(surface, origin, mask, state);
@@ -1446,7 +1450,8 @@ void main() {
 	vec3 result = mix(previous, lighting, 1.0 / history);
 	imageStore(light_out, cell, vec4(result, history));
 	float bright = dot(lighting, vec3(0.299, 0.587, 0.114));
-	imageStore(moment_out, cell, vec4(mix(moment, bright * bright, 1.0 / history), own_mark, 0.0, 0.0));
+	// (kept within what the image holds: an infinity would stay for good)
+	imageStore(moment_out, cell, vec4(mix(moment, min(bright * bright, 6e4), 1.0 / history), own_mark, 0.0, 0.0));
 	imageStore(guide_out, cell, vec4(normal, distance_to_eye));
 }
 """
@@ -1613,7 +1618,7 @@ vec3 upsampled(ivec2 pixel, vec4 g) {
 	ivec2 size = pt_trace_size();
 	vec2 at = (vec2(pixel) + 0.5) / float(scale) - 0.5;
 	ivec2 base = ivec2(floor(at + 0.5));
-	vec3 sum = vec3(0.0), nearest = vec3(0.0);
+	vec3 sum = vec3(0.0), nearest = frame.ambient.rgb;   // (where no cell around saw a surface)
 	float total = 0.0, best = 1e9;
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {

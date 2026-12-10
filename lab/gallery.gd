@@ -36,6 +36,7 @@ func _run_features() -> void:
 	await _check_native()
 	await _check_orthographic()
 	await _check_hooks()
+	await _check_manners()
 	_finish()
 
 ## An empty stage to build on.
@@ -329,6 +330,32 @@ func _check_orthographic() -> void:
 	await _traced(1)
 	_result("and keeps its light as it moves", _difference(still, await _shot("orthographic_moved")) < 8.0)
 	_camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+
+## Switching off leaves nothing behind, and another camera gets its own light.
+func _check_manners() -> void:
+	await _clear(0.5, Color(0.3, 0.3, 0.3))
+	var look := _material(Color(0.6, 0.6, 0.6), 0.7, 0.3)
+	_put(_box_mesh(Vector3(6, 0.2, 6)), look, Vector3(0, -0.1, 0))
+	var lamp := OmniLight3D.new()
+	_stage.add_child(lamp)
+	_look(Vector3(0, 3, 3), Vector3.ZERO)
+	if not await _trace(5): return
+	# Made from what the tracer has changed, as a game's hit flash would be.
+	var copy := look.duplicate() as StandardMaterial3D
+	_put(_ball(0.3), copy, Vector3(0, 0.3, 0))
+	var lamp_copy := lamp.duplicate() as OmniLight3D
+	_stage.add_child(lamp_copy)
+	await _traced(5)
+	var other := Camera3D.new()
+	_stage.add_child(other)
+	other.current = true
+	await _frames(5)
+	_result("another camera sees the ordinary light", _environment.ambient_light_color.is_equal_approx(Color(0.3, 0.3, 0.3)) and look.roughness > 0.6)
+	_camera.current = true
+	_result("and tracing goes on with its own", await _traced(5) and _environment.ambient_light_color == Color.WHITE)
+	_tracer.stop()
+	_result("a material duplicated meanwhile is put right", is_equal_approx(copy.roughness, 0.7) and is_equal_approx(copy.metallic, 0.3) and is_equal_approx(look.roughness, 0.7))
+	_result("and a lamp", lamp_copy.light_cull_mask == lamp.light_cull_mask and lamp.light_cull_mask != 0 and not lamp_copy.has_meta("pt_saved"))
 
 ## Every hook at once: they compile together and each has its say.
 func _check_hooks() -> void:

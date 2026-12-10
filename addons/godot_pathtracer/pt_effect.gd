@@ -686,6 +686,8 @@ func _define(op: Array) -> void:
 		return
 	var slot_index: int = _free_indices.pop_back() if not _free_indices.is_empty() else _next_slot
 	if slot_index == _next_slot: _next_slot += 1
+	# The slot's last holder may have left its own.
+	if _deform_vec4 > 0: _rd.buffer_clear(_deforms, slot_index * _deform_vec4 * 16, _deform_vec4 * 16)
 	var groups := (corners + 63) / 64
 	var jobs := PackedInt32Array()
 	jobs.resize(groups * 4)
@@ -899,7 +901,9 @@ func _build_scene(instances: Array, frame: Dictionary) -> bool:
 	_last_instances = instances
 	var list := _steady_list.duplicate()
 	list.append_array(_describe(instances, _dynamic_pool))
-	if list.is_empty(): return false
+	if list.is_empty():
+		_scene_stale = true
+		return false
 	if list.size() > _tlas_capacity:
 		if _tlas.is_valid(): _rd.free_rid(_tlas)
 		_tlas_capacity = maxi(1024, nearest_po2(list.size()))

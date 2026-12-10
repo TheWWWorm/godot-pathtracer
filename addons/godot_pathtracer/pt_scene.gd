@@ -38,6 +38,7 @@ var _ids := {}      # key -> id
 var _keys := {}     # id -> key
 var _users := {}    # id -> users
 var _held := {}     # id -> [texture layers]
+var _glowing := {}  # ids that give light
 var _layers := {}          # Texture2D -> [layer, has alpha]
 var _layer_textures := {}  # layer -> Texture2D
 var _layer_users := {}     # layer -> users
@@ -70,6 +71,7 @@ func clear() -> void:
 	_keys.clear()
 	_users.clear()
 	_held.clear()
+	_glowing.clear()
 	_layers.clear()
 	_layer_textures.clear()
 	_layer_users.clear()
@@ -110,10 +112,13 @@ func release(id: int) -> void:
 	_keys.erase(id)
 	for layer: int in _held.get(id, []): _release_layer(layer)
 	_held.erase(id)
+	_glowing.erase(id)
 	_ops.append(["free", id])
 
+## (It cannot begin or stop to give light: its surface() decides that.)
 func set_look(id: int, look: Dictionary) -> void:
 	if not _users.has(id): return
+	if look.get("gives_light", false) != _glowing.has(id): look = look.merged({"gives_light": _glowing.has(id)}, true)
 	var before: Array = _held.get(id, [])
 	var made := _material(look)
 	_held[id] = made[1]
@@ -193,6 +198,7 @@ func _define(key: String, arrays: Dictionary, look: Dictionary, dynamic: bool) -
 	_ops.append(["material", id, made[0]])
 	_held[id] = made[1]
 	if look.get("gives_light", false):
+		_glowing[id] = true
 		if not arrays.has("glow"): arrays["glow"] = glow_table(arrays)
 		var glow: Array = arrays.glow
 		_ops.append(["glow", id, glow[0], glow[1], glow[2]])
@@ -409,7 +415,20 @@ static func _channel(texture: Texture2D, channel: int, size: Vector2i) -> Image:
 ## shows none. Slow (the GPU must finish it): call it when the sky changes.
 static func sky_image(environment: Environment, width := 256) -> Image:
 	if environment == null or environment.background_mode != Environment.BG_SKY or environment.sky == null: return null
-	return RenderingServer.environment_bake_panorama(environment.get_rid(), false, Vector2i(width, width / 2))
+	return RenderingServer.sky_bake_panorama(environment.sky.get_rid(), environment.background_energy_multiplier, false, Vector2i(width, width / 2))
+
+## The mean radiance of such an image.
+static func sky_mean(image: Image) -> Color:
+	var sum := Color(0, 0, 0)
+	var total := 0.0
+	for y in 16:
+		var share := sin((y + 0.5) / 16.0 * PI)
+		for x in 32:
+			sum += image.get_pixel((x * 2 + 1) * image.get_width() / 64, (y * 2 + 1) * image.get_height() / 32) * share
+			total += share
+	sum /= total
+	sum.a = 1.0
+	return sum
 
 # -- textures -------------------------------------------------------------------
 

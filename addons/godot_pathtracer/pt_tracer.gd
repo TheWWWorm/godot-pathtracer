@@ -65,6 +65,7 @@ var _changed_branches := {}
 var _held_list := 0
 var _light_seen := []
 var _sky_image: Image
+var _sky_mean: Variant = null
 var _glows := {}   # object id -> [[surface id, radiance, reach]]
 
 func _init() -> void:
@@ -75,6 +76,8 @@ func _init() -> void:
 func start(root: Node3D, camera: Camera3D, environment: Environment, sun: DirectionalLight3D = null, setup := {}) -> String:
 	stop()
 	var missing := Effect.unavailable()
+	if missing == "" and camera.is_inside_tree() and camera.get_viewport().msaa_3d != Viewport.MSAA_DISABLED:
+		missing = "MSAA 3D is on, which draws over the traced picture: switch it off"
 	if missing != "":
 		failed.emit(missing)
 		return missing
@@ -121,7 +124,11 @@ func _exit_tree() -> void:
 
 ## The sky changed: look at it again.
 func refresh_sky() -> void:
-	if is_tracing(): _sky_image = PtScene.sky_image(_environment)
+	if is_tracing(): _see_sky()
+
+func _see_sky() -> void:
+	_sky_image = PtScene.sky_image(_environment)
+	_sky_mean = PtScene.sky_mean(_sky_image) if _sky_image != null else null
 
 ## Drops the lighting gathered so far (after a cut, say).
 func reset_history() -> void:
@@ -153,8 +160,14 @@ func _process(_delta: float) -> void:
 			stop()
 			failed.emit(reason)
 			return
+	if not _camera.is_current():
+		# Another camera shows the scene: it wants its ordinary light.
+		if _contract.applied:
+			_contract.undo()
+			_effect.enabled = false
+		return
 	if not _contract.applied:
-		if not sky is Color: _sky_image = PtScene.sky_image(_environment)
+		if not sky is Color: _see_sky()
 		_contract.apply(_environment)
 		_contract.add_tree(_root)
 		# The sun may live outside the traced tree: the raster must not light with it too.
@@ -220,10 +233,10 @@ func _add(node: Variant) -> void:
 		var made := _scene.surface(key, mi.mesh, i, look, dynamic)
 		if made < 0: continue
 		if look.gives_light:
-			var size := mi.get_aabb().size
+			var size := mi.get_aabb().size * mi.global_transform.basis.get_scale().abs()
 			var area := 2.0 * (size.x * size.y + size.y * size.z + size.z * size.x)
 			if not _glows.has(id): _glows[id] = []
-			_glows[id].append([made, radiance, PtScene.glow_reach(radiance, area)])
+			_glows[id].append([made, radiance, PtScene.glow_reach(radiance, area)])   # (as big as it is now)
 		surfaces.append([made, i, Effect.RAY_GLASS if Contract.is_glass(material) else Effect.RAY_GEOMETRY])
 		if not binds.is_empty() and not _scene.skin(made, mi.mesh, i, binds.size()): binds = []
 	if surfaces.is_empty(): return
@@ -287,7 +300,7 @@ func _snapshot() -> Array:
 			continue
 		var mi := object.node as MeshInstance3D
 		_animate(object, mi)
-		var transform := mi.global_transform
+		var transform := mi.get_global_transform_interpolated()   # as the raster draws it
 		var visible := mi.is_visible_in_tree()
 		if visible and transform == object.transform: object.still += 1
 		else: object.still = 0
@@ -301,6 +314,9 @@ func _snapshot() -> Array:
 	if not _changed_branches.is_empty(): _hold()
 	var frame := _frame()
 	return [_scene.take_ops(), moving, frame]
+
+static func _jumped(now: Color, before: Color) -> bool:
+	return absf(now.get_luminance() - before.get_luminance()) > 0.3 * maxf(now.get_luminance(), before.get_luminance())
 
 func _hold() -> void:
 	_held_list += 1
@@ -334,15 +350,16 @@ func _frame() -> Dictionary:
 	var sun_on := is_instance_valid(_sun) and _sun.is_visible_in_tree() and _sun.light_energy > 0.0
 	var sun := _sun.light_color.srgb_to_linear() * _sun.light_energy if sun_on else Color.BLACK
 	var toward := _sun.global_transform.basis.z.normalized() if sun_on else Vector3.UP
-	var ambient: Color = sky if sky is Color else (_contract.saved_ambient(_environment) if _environment != null else Color.BLACK)
+	var ambient: Color = sky if sky is Color else (_contract.saved_ambient(_environment, _sky_mean) if _environment != null else Color.BLACK)
 	var fog := Vector4.ZERO
 	if _environment != null and _contract.saved_fog(_environment):
 		var f := _environment.fog_light_color.srgb_to_linear() * _environment.fog_light_energy
 		fog = Vector4(f.r, f.g, f.b, _environment.fog_density)
 	var seen := [sun, toward, ambient]
-	if seen != _light_seen:
-		if not _light_seen.is_empty(): _effect.reset_history()
-		_light_seen = seen
+	# A sun that jumps leaves the old light behind; one that creeps is followed as it goes.
+	if not _light_seen.is_empty() and (toward.dot(_light_seen[1]) < 0.999 or _jumped(sun, _light_seen[0]) or _jumped(ambient, _light_seen[2])):
+		_effect.reset_history()
+	_light_seen = seen
 	var records := PackedFloat32Array()
 	for id: int in _lights.keys():
 		var light: Variant = _lights[id]
