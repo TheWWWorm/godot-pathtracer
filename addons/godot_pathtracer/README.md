@@ -113,6 +113,7 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `PT_SEPARATE_SURFACES` | 0 | 1: light is never smoothed from one object to another, for flat cards that face alike |
 | `PT_ONE_SAMPLE` | 0 | 1: never more than one sample a pixel and frame. About 15% faster than merely asking for one |
 | `PT_SOLID_SHADOWS` | 0 | 1: cutouts shade like solid surfaces. Faster where there are many |
+| `PT_MATCH_OPEN` | 0 | 1: what `pt_hook_open` opens is open to the camera too, where the raster cuts it away as well |
 | `PT_REQUIRE_TAG` | 0 | 1: only pixels whose shader follows the contract are traced |
 
 The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.

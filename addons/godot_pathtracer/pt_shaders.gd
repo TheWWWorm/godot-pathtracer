@@ -339,6 +339,9 @@ layout(set = 1, binding = 15, rg16f) uniform writeonly image2D moment_out;
 #ifndef PT_REQUIRE_TAG
 #define PT_REQUIRE_TAG 0   // 1: only pixels the raster contract marked are traced
 #endif
+#ifndef PT_MATCH_OPEN
+#define PT_MATCH_OPEN 0   // 1: the camera's rays ask pt_hook_open too (the raster cuts away the same)
+#endif
 #ifndef PT_ONE_SAMPLE
 #define PT_ONE_SAMPLE 0   // 1: never more than one sample a pixel and frame, which is about 15% faster than asking for one
 #endif
@@ -1133,7 +1136,8 @@ void main() {
 			resolve_coverage(payload, eye, view_direction);
 			if (first.found == 0u) first = payload;
 			Slot seen = slots[instance_slot(payload.instance)];
-			if ((seen.geometry.z & SLOT_ALPHA) == 0u || surface_albedo(seen, payload.uv, 0.0).a >= seen.tint.a) break;
+			if (((seen.geometry.z & SLOT_ALPHA) == 0u || surface_albedo(seen, payload.uv, 0.0).a >= seen.tint.a)
+				&& (PT_MATCH_OPEN == 0 || !pt_hook_open(seen, eye + view_direction * payload.distance))) break;
 			window = payload.distance + 0.0001;
 			if (i == 7 || window >= distance_to_eye + tolerance) {
 				payload = first;
