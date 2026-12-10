@@ -19,6 +19,8 @@ extends RefCounted
 ##                                      flat pane); tint is then the share of light
 ##                                      left after a metre (a pane: after passing).
 ##                                      Its instances take the mask Effect.RAY_GLASS
+##   gives_light                        its emission lights the scene as a lamp does (far
+##                                      less noise): name it in the frame's "glows" too
 ##   cull_back (default true)           as the raster draws it
 ##   words                              two ints for the game's hooks (Slot.more.zw)
 ##   flags                              further Effect.SURFACE_* bits
@@ -180,6 +182,10 @@ func _define(key: String, arrays: Dictionary, look: Dictionary, dynamic: bool) -
 	var made := _material(look)
 	_ops.append(["material", id, made[0]])
 	_held[id] = made[1]
+	if look.get("gives_light", false):
+		if not arrays.has("glow"): arrays["glow"] = glow_table(arrays)
+		var glow: Array = arrays.glow
+		_ops.append(["glow", id, glow[0], glow[1], glow[2]])
 	return id
 
 func _arrays(mesh: Mesh, index: int) -> Dictionary:
@@ -206,6 +212,46 @@ static func read_arrays(mesh: Mesh, index: int) -> Dictionary:
 	if uv.size() != vertices.size(): uv.resize(vertices.size())
 	if vertices.is_empty() or indices.is_empty(): return {}
 	return {"positions": vertices.to_byte_array(), "vertices": vertices.size(), "index": indices.to_byte_array(), "uv": uv.to_byte_array()}
+
+## For geometry that gives light: [alias table, area, bounds]. The table picks
+## a triangle by its area (Vose's method: a share to keep the one picked, and
+## the one to take instead).
+static func glow_table(arrays: Dictionary) -> Array:
+	var vertices: PackedVector3Array = (arrays.positions as PackedByteArray).to_vector3_array()
+	var index: PackedInt32Array = (arrays.index as PackedByteArray).to_int32_array()
+	var count := index.size() / 3
+	var areas := PackedFloat32Array()
+	var total := 0.0
+	var bounds := AABB(vertices[index[0]], Vector3.ZERO)
+	for t in count:
+		var a := vertices[index[t * 3]]
+		var b := vertices[index[t * 3 + 1]]
+		var c := vertices[index[t * 3 + 2]]
+		bounds = bounds.expand(a).expand(b).expand(c)
+		areas.append((b - a).cross(c - a).length() * 0.5)
+		total += areas[t]
+	var table := PackedFloat32Array()
+	table.resize(count * 2)
+	var under := []
+	var over := []
+	for t in count:
+		areas[t] = areas[t] * count / maxf(total, 1e-12)
+		table[t * 2] = 1.0
+		table[t * 2 + 1] = t
+		if areas[t] < 1.0: under.append(t)
+		else: over.append(t)
+	while not under.is_empty() and not over.is_empty():
+		var small: int = under.pop_back()
+		var large: int = over.back()
+		table[small * 2] = areas[small]
+		table[small * 2 + 1] = large
+		areas[large] -= 1.0 - areas[small]
+		if areas[large] < 1.0: under.append(over.pop_back())
+	return [table.to_byte_array(), total, bounds]
+
+## How far a glowing surface is worth lighting from: where it gives `least`.
+static func glow_reach(radiance: Color, area: float, least := 0.01) -> float:
+	return clampf(sqrt(radiance.get_luminance() * area / (PI * least)), 1.0, 60.0)
 
 # -- looks ----------------------------------------------------------------------
 
@@ -272,6 +318,7 @@ func _material(look: Dictionary) -> Array:
 	var scale: Vector2 = look.get("uv_scale", Vector2.ONE)
 	var offset: Vector2 = look.get("uv_offset", Vector2.ZERO)
 	var uv := Vector4(scale.x, scale.y, float(look.get("world_size", 1.0)), 0.0) if world_uv else Vector4(scale.x, scale.y, offset.x, offset.y)
+	if look.get("gives_light", false): flags |= Effect.SURFACE_LIGHT_EMITTER
 	if look.has("glass"):
 		flags |= Effect.SURFACE_GLASS
 		cutoff = float(look.glass)

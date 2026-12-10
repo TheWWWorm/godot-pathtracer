@@ -13,6 +13,9 @@ extends CompositorEffect
 ##   denoiser                    an object whose denoise(effect, buffers, scene,
 ##                               size) -> bool runs on the render thread after
 ##                               the rays; true: it wrote the picture itself
+##   open_flags                  SURFACE_* bits of what pt_hook_open may open (default
+##                               every surface, when the hooks define it). While the
+##                               scene has none and no cutouts, shadows are faster
 ##   vertices, corners, objects  geometry budget
 ##   lights                      light budget
 ##   layer_size, layers          texture array (square RGBA8 layers)
@@ -25,6 +28,8 @@ extends CompositorEffect
 ##   ["material", id, record]                pt_scene.gd record()
 ##   ["pose", id, positions]                 new vertex positions (empty: only
 ##                                           run the deform hook again)
+##   ["glow", id, alias table, area]        it lights its surroundings, see
+##                                           frame.glows and pt_scene.gd glow_table
 ##   ["deform", id, bytes]                   its vec4s for the deform hook
 ##   ["skin", id, bones, weights, binds]     uint32 x4 and float32 x4 a vertex
 ##   ["bones", id, matrices]                 three float32 x4 rows a bind
@@ -99,6 +104,8 @@ var _user_vec4 := 1
 var _user_textures := 0
 var _deform_vec4 := 0
 var _denoiser: Object
+var _open_flags := SURFACE_ALPHA | SURFACE_THIN
+var _all_open := false
 var _frame_bytes := 0
 var _sources := {}
 
@@ -148,6 +155,7 @@ var _nearest := RID()
 var _smooth := RID()
 var _deforms := RID()
 var _black := RID()
+var _glows := RID()
 var _sky := RID()
 var _sky_image: Image
 var _tlas := RID()
@@ -187,6 +195,7 @@ var _steady_list: Array[RDAccelerationStructureInstance] = []
 var _steady_for := []
 # Slots built, freed or turned since: what holds them is described again.
 var _changed := {}
+var _cut := {}   # ids of slots with something cut away
 var _scene_stale := true
 var _last_instances := []
 var _dynamic_pool := []
@@ -208,6 +217,8 @@ func _init(setup := {}) -> void:
 	_user_textures = int(setup.get("user_textures", 0))
 	if String(setup.get("deform", "")) != "": _deform_vec4 = maxi(int(setup.get("deform_vec4", 0)), 1)
 	_denoiser = setup.get("denoiser")
+	_open_flags |= int(setup.get("open_flags", 0))
+	_all_open = not setup.has("open_flags") and "PT_HOOK_OPEN" in String(setup.get("hooks", ""))
 	_frame_bytes = SHADERS.FRAME_BYTES + _user_vec4 * 16
 	_sources = SHADERS.sources(setup)
 	_vertex_ranges = Ranges.new(_vertex_capacity)
@@ -486,9 +497,10 @@ func _prepare() -> bool:
 	dot.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
 	dot.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 	_black = _rd.texture_create(dot, RDTextureView.new(), [PackedByteArray([0, 0, 0, 255])])
+	_glows = _rd.storage_buffer_create((_corner_capacity / 3 + 1) * 8)
 	_deforms = _rd.storage_buffer_create(maxi(object_capacity * _deform_vec4, 1) * 16)
 	for rid: RID in [_expand_pipeline, _skin_pipeline, _filter_pipeline, _composite_pipeline, _source, _source_uv, _indices, _corner_uv, _jobs,
-			_corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sampler, _nearest, _smooth, _black, _deforms]:
+			_corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sampler, _nearest, _smooth, _black, _deforms, _glows]:
 		if not rid.is_valid(): return false
 	return true
 
@@ -581,6 +593,7 @@ func _apply_ops(ops: Array) -> void:
 			"material": _update_material(op[1], op[2])
 			"pose": _pose(op[1], op[2])
 			"deform": _deform(op[1], op[2])
+			"glow": _glow(op)
 			"skin": _skin(op)
 			"bones": _bones(op[1], op[2])
 			"free":
@@ -702,6 +715,8 @@ func _update_material(id: int, record: PackedByteArray) -> void:
 	var flags := record.decode_u32(8)
 	# Vulkan's ray-facing test sees Godot's raster fronts with reversed winding.
 	var facing := RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FLIP_FACING_BIT if (flags & SURFACE_PRIMARY_CULL_BACK) != 0 else DOUBLE_SIDED
+	if _all_open or (flags & _open_flags) != 0: _cut[id] = true
+	else: _cut.erase(id)
 	if slot.facing != facing: _changed[id] = true
 	slot.facing = facing
 	record = record.duplicate()
@@ -717,6 +732,34 @@ func _pose(id: int, positions: PackedByteArray) -> void:
 		if positions.size() != slot.vertices * 12: return
 		_rd.buffer_update(_source, slot.vertex * 12, positions.size(), positions)
 	_dirty[id] = true
+
+func _glow(op: Array) -> void:
+	var slot: Dictionary = _slots.get(op[1], {})
+	if slot.is_empty(): return
+	var table: PackedByteArray = op[2]
+	slot.area = float(op[3])
+	slot.bounds = op[4]
+	_rd.buffer_update(_glows, slot.corner / 3 * 8, mini(table.size(), slot.corners / 3 * 8), table)
+
+## Light records of the glowing surfaces (pt_shaders.gd is_glow), two each.
+func _glow_records(glows: Array) -> PackedFloat32Array:
+	var records := PackedFloat32Array()
+	for glow: Array in glows:
+		var slot: Dictionary = _slots.get(glow[0], {})
+		if slot.is_empty() or not slot.posed or not slot.has("area"): continue
+		var place: Transform3D = glow[1]
+		var radiance: Color = glow[2]
+		var bounds: AABB = place * (slot.bounds as AABB)
+		var at := bounds.get_center()
+		var scale := absf(place.basis.determinant()) ** (2.0 / 3.0)
+		var x := place.basis.x
+		var y := place.basis.y
+		var z := place.basis.z
+		var o := place.origin
+		records.append_array([at.x, at.y, at.z, bounds.size.length() * 0.5, radiance.r, radiance.g, radiance.b, float(glow[3]),
+			slot.index, slot.corners / 3, slot.area * scale, -4.0, slot.area, 0.0, 0.0, -1.0,
+			x.x, y.x, z.x, o.x, x.y, y.y, z.y, o.y, x.z, y.z, z.z, -5.0, o.z, 0.0, 0.0, -1.0])
+	return records
 
 func _deform(id: int, bytes: PackedByteArray) -> void:
 	var slot: Dictionary = _slots.get(id, {})
@@ -761,6 +804,7 @@ func _free_slot(id: int) -> bool:
 	var slot: Dictionary = _slots.get(id, {})
 	if slot.is_empty(): return false
 	_changed[id] = true
+	_cut.erase(id)
 	_free_skin(slot)
 	if slot.blas.is_valid(): _rd.free_rid(slot.blas)
 	_vertex_ranges.release(slot.vertex, slot.vertices)
@@ -891,6 +935,8 @@ func _describe(entries: Array, pool: Array = []) -> Array[RDAccelerationStructur
 ##   sky_image       Image of the sky all round (pt_scene.gd sky_image), linear;
 ##                   a new Image object is uploaded, the same one is not
 ##   sky_strength    its brightness (default 1)
+##   glows           glowing surfaces that give light: [id, Transform3D, mean
+##                   radiance (Color), reach in metres]
 ##   textures        the game's Texture2Ds (user_textures of them)
 ##   filter_passes   smoothing steps, each twice as wide as the last (default 4)
 ##   scale           pixels a lighting sample covers each way: 1 (default) to 4
@@ -900,7 +946,7 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	# (get_ray_projection lacks it, and every primary ray would miss).
 	var projection := scene.get_cam_projection()
 	var view_projection := projection * Projection(camera.affine_inverse())
-	var flags := (1 if history_reset else 0) | int(frame.get("view_flags", 0)) | (16 if moves else 0)
+	var flags := (1 if history_reset else 0) | int(frame.get("view_flags", 0)) | (16 if moves else 0) | (0 if _cut.is_empty() else 32)
 	history_reset = false
 	var data := PackedByteArray()
 	data.resize(_frame_bytes)
@@ -912,6 +958,14 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	at = _put4(data, at, Vector4(_previous_camera.x, _previous_camera.y, _previous_camera.z, 1.0))
 	for key: String in ["sun_direction", "sun_color", "ambient"]: at = _put4(data, at, frame[key])
 	var lights: PackedFloat32Array = frame.lights
+	if frame.has("glows"):
+		# A copy: the packet's own must stay as it came.
+		lights = lights.duplicate()
+		if lights.size() > light_limit * LIGHT_FLOATS: lights.resize(light_limit * LIGHT_FLOATS)
+		var glowing := _glow_records(frame.glows)
+		var room := (light_limit * LIGHT_FLOATS - lights.size()) / (2 * LIGHT_FLOATS) * 2 * LIGHT_FLOATS
+		if glowing.size() > room: glowing.resize(room)
+		lights.append_array(glowing)
 	var light_count := mini(lights.size() / LIGHT_FLOATS, light_limit)
 	if light_count > 0: _rd.buffer_update(_light_buffer, 0, light_count * LIGHT_FLOATS * 4, lights.to_byte_array())
 	for value: int in [_frame_number, size.x, size.y, flags, light_count, int(frame.history), int(frame.samples), int(frame.bounces)]:
@@ -967,7 +1021,7 @@ func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictio
 	tlas.add_id(_tlas)
 	var frame_block := frame_uniform()
 	var common: Array[RDUniform] = [frame_block, tlas, _storage(2, _corners), _storage(3, _corner_uv), _storage(4, _slot_buffer), albedo, _storage(6, _light_buffer),
-		_sampled(7, _sky if _sky.is_valid() else _black, _smooth)]
+		_storage(9, _glows), _sampled(7, _sky if _sky.is_valid() else _black, _smooth)]
 	if _user_textures > 0:
 		var textures := RDUniform.new()
 		textures.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
@@ -1069,7 +1123,7 @@ func _free_all() -> void:
 	_clear_scene()
 	var owned: Array[RID] = [_tlas, _sbt, _expand_pipeline, _skin_pipeline, _trace_pipeline, _filter_pipeline, _composite_pipeline,
 		_expand_shader, _skin_shader, _trace_shader, _filter_shader, _composite_shader,
-		_source, _source_uv, _indices, _corner_uv, _jobs, _corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sampler, _nearest, _smooth, _black, _sky, _deforms]
+		_source, _source_uv, _indices, _corner_uv, _jobs, _corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sampler, _nearest, _smooth, _black, _sky, _deforms, _glows]
 	_sky_image = null
 	_free_images()
 	for rid in owned:
@@ -1079,7 +1133,7 @@ func _free_all() -> void:
 	_tlas_capacity = 0
 	for rid_name: StringName in [&"_expand_shader", &"_expand_pipeline", &"_skin_shader", &"_skin_pipeline", &"_trace_shader", &"_trace_pipeline",
 			&"_filter_shader", &"_filter_pipeline", &"_composite_shader", &"_composite_pipeline", &"_source", &"_source_uv", &"_indices", &"_corners", &"_corner_uv", &"_jobs",
-			&"_slot_buffer", &"_frame_buffer", &"_light_buffer", &"_albedo", &"_sampler", &"_nearest", &"_smooth", &"_black", &"_sky", &"_deforms"]:
+			&"_slot_buffer", &"_frame_buffer", &"_light_buffer", &"_albedo", &"_sampler", &"_nearest", &"_smooth", &"_black", &"_sky", &"_deforms", &"_glows"]:
 		set(rid_name, RID())
 	_mutex.lock()
 	_ready_state = UNTRIED

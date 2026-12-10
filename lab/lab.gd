@@ -34,6 +34,7 @@ var _update := false
 var _fail := ""
 var _budget := false
 var _features := false
+var _ab := ""
 ## Set while a check drives the moving things itself.
 var _driven := false
 var _failures := 0
@@ -45,6 +46,7 @@ func _ready() -> void:
 		elif arg == "--update": _update = true
 		elif arg == "--budget": _budget = true
 		elif arg == "--features": _features = true
+		elif arg.begins_with("--ab="): _ab = arg.get_slice("=", 1)
 		elif arg.begins_with("--fail="): _fail = arg.get_slice("=", 1)
 	_build()
 	_tracer = Tracer.new()
@@ -52,6 +54,7 @@ func _ready() -> void:
 	if _fail != "": _run_fallback()
 	elif _budget: _run_budget()
 	elif _features: _run_features()
+	elif _ab != "": _run_ab()
 	elif _check: _run_checks()
 	else: _tracer.start(self, _camera, _environment, _sun)
 
@@ -126,6 +129,38 @@ func _run_checks() -> void:
 	_result("stopping restores the raster", _difference(raster, after) < 0.05, "mean %.3f of 255" % _difference(raster, after))
 	_finish()
 
+## Times the tracer as it is against itself with a GLSL macro defined, turn by
+## turn, so that whatever else the graphics card is doing burdens both alike:
+##   godot --path . -- --ab=SOME_MACRO
+func _run_ab() -> void:
+	var best := [1e9, 1e9]
+	var noise := [0.0, 0.0]
+	var goal: Image
+	for turn in 8:
+		_tracer.start(self, _camera, _environment, _sun, {"defines": "" if turn % 2 == 0 else "#define " + _ab.replace(":", " ")})
+		if not await _traced(40): break
+		best[turn % 2] = minf(best[turn % 2], await _gpu_time())
+		_tracer.filter_passes = 0
+		_tracer.view_flags = Effect.VIEW_LIGHT
+		if goal == null: goal = await _converged("goal_ab")
+		_tracer.reset_history()
+		await _traced(24)
+		noise[turn % 2] += _error(goal, await _shot("ab%d" % (turn % 2))) / 4.0
+		_tracer.filter_passes = 4
+		_tracer.view_flags = 0
+		_tracer.stop()
+		await _frames(10)
+	print("MEASURE %.3f ms, noise %.3f; with %s %.3f ms, noise %.3f" % [best[0], noise[0], _ab, best[1], noise[1]])
+	_finish()
+
+## Root mean square difference, of 255: what stands out counts for more.
+func _error(a: Image, b: Image) -> float:
+	var x := a.get_data()
+	var y := b.get_data()
+	var sum := 0
+	for i in x.size(): sum += (x[i] - y[i]) * (x[i] - y[i])
+	return sqrt(float(sum) / x.size())
+
 # How far pictures are from a converged one (MEASURE lines), in 255ths.
 func _run_features() -> void:
 	await _frames(90)
@@ -199,7 +234,7 @@ func _difference_in(a: Image, b: Image, area: Rect2i) -> float:
 func _gpu_time() -> float:
 	var rd := RenderingServer.get_rendering_device()
 	var best := 1e9
-	for frame in 20:
+	for frame in 120:
 		await get_tree().process_frame
 		var from := -1
 		for i in rd.get_captured_timestamps_count():

@@ -28,11 +28,15 @@ var bounces := 2
 var history := 24
 ## Pixels a lighting sample covers each way: 2 traces a quarter of the rays.
 var resolution_scale := 1
+## Smoothing steps (0: the raw light).
+var filter_passes := 4
 var view_flags := 0
 var light_size := 0.1
 ## Sky radiance for rays that escape (linear); null = the environment's sky, or its ambient.
 var sky: Variant = null
 var reflections := 1.0
+## Glowing surfaces light the scene as lamps do.
+var glowing_lights := true
 ## pt_quality.gd level; "" = the values above.
 var quality := ""
 
@@ -53,6 +57,7 @@ var _changed_branches := {}
 var _held_list := 0
 var _light_seen := []
 var _sky_image: Image
+var _glows := {}   # object id -> [[surface id, radiance, reach]]
 
 func _init() -> void:
 	process_priority = 1000
@@ -96,6 +101,7 @@ func stop() -> void:
 	_effect = null
 	_scene = null
 	_objects.clear()
+	_glows.clear()
 	_lights.clear()
 	_scanned = false
 	_branches.clear()
@@ -152,6 +158,7 @@ func _process(_delta: float) -> void:
 		_effect.queue_reset(false)
 		_scene.clear()
 		_objects.clear()
+		_glows.clear()
 		_branches.clear()
 		_changed_branches.clear()
 		_held_list += 1
@@ -194,8 +201,16 @@ func _add(node: Variant) -> void:
 		if not _traceable(material): continue
 		var key := "%d:%d:%d" % [mi.mesh.get_instance_id(), i, material.get_instance_id()]
 		if dynamic: key += ":%d" % id
-		var made := _scene.surface(key, mi.mesh, i, PtScene.look_of(material), dynamic)
+		var look := PtScene.look_of(material)
+		var radiance := _radiance(look)
+		look["gives_light"] = glowing_lights and radiance.get_luminance() > 0.05
+		var made := _scene.surface(key, mi.mesh, i, look, dynamic)
 		if made < 0: continue
+		if look.gives_light:
+			var size := mi.get_aabb().size
+			var area := 2.0 * (size.x * size.y + size.y * size.z + size.z * size.x)
+			if not _glows.has(id): _glows[id] = []
+			_glows[id].append([made, radiance, PtScene.glow_reach(radiance, area)])
 		surfaces.append([made, i, Effect.RAY_GLASS if Contract.is_glass(material) else Effect.RAY_GEOMETRY])
 		if not binds.is_empty() and not _scene.skin(made, mi.mesh, i, binds.size()): binds = []
 	if surfaces.is_empty(): return
@@ -203,7 +218,19 @@ func _add(node: Variant) -> void:
 		"skeleton": skeleton if not binds.is_empty() else null, "binds": binds, "pose": PackedByteArray(),
 		"morphs": PackedFloat32Array() if morphs and binds.is_empty() else null}
 
+## The mean light a look gives off.
+static func _radiance(look: Dictionary) -> Color:
+	var energy := float(look.get("emission_energy", 0.0))
+	if energy <= 0.0: return Color.BLACK
+	var colour: Color = look.get("emission", Color.BLACK)
+	var texture: Texture2D = look.get("emission_texture")
+	if texture != null:
+		var mean := PtScene.average(texture)
+		colour = colour * mean if look.get("emission_multiply", false) else colour + mean
+	return colour * energy
+
 func _drop(id: int) -> void:
+	_glows.erase(id)
 	var object: Dictionary = _objects[id]
 	for made: Array in object.surfaces: _scene.release(made[0])
 	if object.held: _changed_branches[object.branch] = true
@@ -305,13 +332,18 @@ func _frame() -> Dictionary:
 		var shadowed := Contract.saved_shadow(l)
 		records.append_array(PackedFloat32Array(PtScene.light_record(l, l.light_color.srgb_to_linear() * l.light_energy,
 			maxf(l.light_size, light_size), 0.05 if shadowed else 0.5, l.light_specular)))
-	var values := {"statics": [], "static_version": 0, "groups": _branches.values(), "held_list": _held_list, "lights": records,
+	var glows := []
+	for id: int in _glows:
+		var object: Dictionary = _objects.get(id, {})
+		if object.is_empty() or not (object.node as Node3D).is_visible_in_tree(): continue
+		for glow: Array in _glows[id]: glows.append([glow[0], object.transform, glow[1], glow[2]])
+	var values := {"glows": glows, "statics": [], "static_version": 0, "groups": _branches.values(), "held_list": _held_list, "lights": records,
 		"sun_direction": Vector4(toward.x, toward.y, toward.z, tan(SUN_RADIUS)),
 		"sun_color": Vector4(sun.r, sun.g, sun.b, 1.0 if sun_on else 0.0),
 		"ambient": Vector4(ambient.r, ambient.g, ambient.b, 0.5), "fog": fog,
 		"tuning": Vector4(1.0, 0.0, 0.5, _sun.light_specular if sun_on else 0.0),
 		"sky_top": Vector4(ambient.r, ambient.g, ambient.b, reflections),
 		"sky_horizon": Vector4(ambient.r, ambient.g, ambient.b, 1.0),
-		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale, "sky_image": _sky_image}
+		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale, "filter_passes": filter_passes, "sky_image": _sky_image}
 	if quality != "": values.merge(Quality.values(quality), true)
 	return values

@@ -38,7 +38,7 @@ layout(set = 0, binding = 0, std430) readonly buffer Frame {
 	vec4 sun_direction;     // towards the sun; w = tan of the sun's angular radius
 	vec4 sun_color;         // linear colour times energy; w = 1 while the sun shines
 	vec4 ambient;           // sky radiance (the raster's flat ambient, linear); w = residual share at the last bounce
-	uvec4 info;             // frame, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug, 16 motion vectors)
+	uvec4 info;             // frame, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug, 16 motion vectors, 32 something is cut away)
 	uvec4 counts;           // lights, longest history, samples per pixel, diffuse bounces
 	vec4 fog;               // linear fog colour times energy; w = density (0 = no fog)
 	vec4 tuning;            // x = sky strength, y = extra offset for fallback pixels, z = light-view gain, w = the sun's light_specular
@@ -73,6 +73,8 @@ layout(set = 0, binding = 5) uniform sampler2DArray albedo;
 // cone exponent, distance decay, shadow clearance (negative for the viewer's
 // own lights), light_specular.
 layout(set = 0, binding = 6, std430) readonly buffer Lights { vec4 lights[]; };
+// Triangles of glowing surfaces, by corner / 3: an alias table that picks one by its area (Vose).
+layout(set = 0, binding = 9, std430) readonly buffer Glows { vec2 glows[]; };
 layout(set = 0, binding = 7) uniform sampler2D sky_picture;   // all round, linear (see sky_at)
 #if PT_USER_TEXTURES > 0
 layout(set = 0, binding = 8) uniform sampler2D user_textures[PT_USER_TEXTURES];   // the game's own, for its hooks
@@ -553,6 +555,14 @@ bool soft_open(Slot look, vec3 direction) {
 	return float(seed >> 8) / 16777216.0 >= surface_albedo(look, payload.uv, 0.0).a * look.tint.a;
 }
 
+// Whether the ray goes on through the hit in the payload.
+bool opened(vec3 origin, vec3 direction) {
+	resolve_coverage(payload, origin, direction);
+	Slot look = slots[instance_slot(payload.instance)];
+	return ((look.geometry.z & SLOT_ALPHA) != 0u && surface_albedo(look, payload.uv, 0.0).a < look.tint.a)
+		|| soft_open(look, direction) || pt_hook_open(look, origin + direction * payload.distance);
+}
+
 Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint flags, bool shadow_ray) {
 	payload.shadow_ray = shadow_ray;
 	// Coverage is tested here: advance past each cut-away hit.
@@ -560,11 +570,7 @@ Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint
 	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
 		traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
 		if (payload.found == 0u) return payload;
-		resolve_coverage(payload, origin, direction);
-		Slot look = slots[instance_slot(payload.instance)];
-		if (((look.geometry.z & SLOT_ALPHA) != 0u && surface_albedo(look, payload.uv, 0.0).a < look.tint.a)
-				|| soft_open(look, direction)
-				|| pt_hook_open(look, origin + direction * payload.distance)) {
+		if (opened(origin, direction)) {
 			start = payload.distance + 0.0001;
 			continue;
 		}
@@ -576,12 +582,34 @@ Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint
 }
 
 bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
-	return closest(origin, direction, max_distance, mask, gl_RayFlagsNoneEXT, true).found != 0u;
+	// Where nothing in the scene is cut away, the first touch is the answer.
+	bool solid = (frame.info.w & 32u) == 0u;
+	uint flags = solid ? gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT : gl_RayFlagsNoneEXT;
+	payload.shadow_ray = true;
+	float start = 0.0;
+	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
+		payload.found = 1u;
+		traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
+		if (payload.found == 0u) return false;
+		if (solid || !opened(origin, direction)) return true;
+		start = payload.distance + 0.0001;
+	}
+	return false;
 }
 
+// Random numbers that fill their range evenly over the frames (Roberts' R2
+// points, in pairs): each pair starts at its own place and takes the frames
+// in its own order, so that they do not march in step. state counts the
+// numbers drawn for a pixel.
+uint pt_seed = 0u;
+uint pt_sample = 0u;
+
 float random(inout uint state) {
-	state = hash(state);
-	return float(state >> 8) / 16777216.0;
+	uint h = hash(pt_seed ^ ((state >> 1u) * 0x9e3779b9u));
+	uint turn = pt_sample ^ (h & 63u);
+	uint x = (state & 1u) == 0u ? h * 0x2c1b3c6du + turn * 3242174889u : hash(h + 7u) + turn * 2447445414u;
+	state++;
+	return float(x >> 8) / 16777216.0;
 }
 
 void basis(vec3 n, out vec3 t, out vec3 b) {
@@ -612,7 +640,12 @@ float spot_cone(vec4 spot, vec4 extra, vec3 away) {
 
 // Rect lights (spot.w -3, from glowing facade cells): one-sided quads of radiance colour.rgb around
 // place.xyz, half-axes spot.xyz and extra.xyz, facing cross(spot.xyz, extra.xyz).
-bool is_rect(vec4 spot) { return spot.w < -2.5; }
+bool is_rect(vec4 spot) { return spot.w < -2.5 && spot.w > -3.5; }
+
+// Glowing surfaces (spot.w -4): place is their middle and reach round it, colour their mean
+// radiance, spot.xyz their slot, triangles and area, and the next record holds their transform
+// (spot.w of it -5: no light of its own).
+bool is_glow(vec4 spot) { return spot.w < -3.5 && spot.w > -4.5; }
 
 float reach_window(float d, float reach) {
 	float x = d / max(reach, 1e-4);
@@ -635,16 +668,23 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 	if (count == 0u) return vec3(0.0);
 	float total = 0.0, chosen_weight = 0.0;
 	uint chosen = 0u;
+	float pick = random(state);
 	for (uint i = 0u; i < count; i++) {
+		vec4 spot = lights[i * 4u + 2u];
+		if (spot.w < -4.5) continue;
 		vec4 place = lights[i * 4u], colour = lights[i * 4u + 1u];
 		vec3 to = place.xyz - p;
 		float d = length(to);
-		if (d >= colour.w) continue;
-		vec4 spot = lights[i * 4u + 2u], extra = lights[i * 4u + 3u];
+		if (d >= colour.w + (is_glow(spot) ? place.w : 0.0)) continue;
+		vec4 extra = lights[i * 4u + 3u];
 		vec3 l = to / max(d, 1e-4);
 		float facing = dot(n, l);
 		float bright;
-		if (is_rect(spot)) {
+		if (is_glow(spot)) {
+			// About what it gives from its middle, spread over all sides.
+			bright = dot(colour.rgb, vec3(0.3, 0.6, 0.1)) * spot.z * 0.5 * reach_window(d, colour.w + place.w)
+				/ (3.14159265 * (d * d + place.w * place.w * 0.25));
+		} else if (is_rect(spot)) {
 			vec3 qn = normalize(cross(spot.xyz, extra.xyz));
 			float area = 4.0 * length(spot.xyz) * length(extra.xyz);
 			float out_facing = dot(qn, -l) + place.w / max(d, place.w);
@@ -657,11 +697,50 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 		if (w <= 0.0) continue;
 		level += bright * max(facing, 0.0);
 		total += w;
-		if (random(state) * total < w) { chosen = i; chosen_weight = w; }
+		// One number picks among them all: what is left of it after each choice is as random.
+		float share = w / total;
+		if (pick < share) { chosen = i; chosen_weight = w; pick /= share; }
+		else pick = (pick - share) / max(1.0 - share, 1e-6);
 	}
 	if (total <= 0.0 || chosen_weight <= 0.0) return vec3(0.0);
 	vec4 place = lights[chosen * 4u], colour = lights[chosen * 4u + 1u];
 	vec4 spot = lights[chosen * 4u + 2u], extra = lights[chosen * 4u + 3u];
+	if (is_glow(spot)) {
+		// A point of one of its triangles, picked by area.
+		uint first = slots[uint(spot.x)].geometry.x;
+		uint count = uint(spot.y);
+		float u = random(state) * spot.y;
+		uint k = min(uint(u), count - 1u);
+		vec2 table = glows[first / 3u + k];
+		if (u - float(k) >= table.x) k = uint(table.y);
+		float a = random(state), b = random(state);
+		if (a + b > 1.0) { a = 1.0 - a; b = 1.0 - b; }
+		uint c = first + k * 3u;
+		vec3 pa = corner(c), ab = corner(c + 1u) - pa, ac = corner(c + 2u) - pa;
+		float local_area = length(cross(ab, ac));
+		vec4 row0 = lights[chosen * 4u + 4u], row1 = lights[chosen * 4u + 5u];
+		vec4 row2 = vec4(lights[chosen * 4u + 6u].xyz, lights[chosen * 4u + 7u].x);
+		mat3 turned = transpose(mat3(row0.xyz, row1.xyz, row2.xyz));
+		vec3 facing = cross(turned * ab, turned * ac);
+		float world_area = length(facing);
+		if (local_area <= 0.0 || world_area <= 0.0) return vec3(0.0);
+		vec3 target = turned * (pa + ab * a + ac * b) + vec3(row0.w, row1.w, row2.w);
+		vec3 to = target - p;
+		float d = length(to);
+		vec3 direction = to / max(d, 1e-4);
+		float n_dot_l = dot(n, direction);
+		float out_cos = abs(dot(facing, direction)) / world_area;
+		if (n_dot_l <= 0.0 || out_cos <= 1e-4) return vec3(0.0);
+		if (mask != 0u && occluded(p, direction, max(d * 0.999 - 0.005, 0.005), mask)) return vec3(0.0);
+		Slot look = slots[uint(spot.x)];
+		vec2 uv = corner_uvs[c] * (1.0 - a - b) + corner_uvs[c + 1u] * a + corner_uvs[c + 2u] * b;
+		vec3 radiance = surface_emission(look, uv * look.uv.xy + look.uv.zw, 2.0);
+		// spot.z is its area in world metres for its transform's mean scale; the
+		// triangle's own area over its share of the pick is exact for any.
+		float area = extra.x * world_area / local_area;
+		vec3 received = radiance * area * out_cos * reach_window(d, colour.w + place.w) / (3.14159265 * max(d * d, 0.01)) * total / chosen_weight;
+		return pt_hook_lamps(received, total) * pt_hook_cosine(n_dot_l);
+	}
 	if (is_rect(spot)) {
 		vec3 target = place.xyz + spot.xyz * (random(state) * 2.0 - 1.0) + extra.xyz * (random(state) * 2.0 - 1.0);
 		vec3 to = target - p;
@@ -968,7 +1047,9 @@ void main() {
 		untraced(pixel, cell, lit, distance_to_eye);
 		return;
 	}
-	uint state = hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + frame.info.x * 26699u);
+	pt_seed = hash(uint(cell.x) * 1973u + uint(cell.y) * 9277u);
+	pt_sample = frame.info.x;
+	uint state = 0u;
 	PtSurface surface;
 	surface.fallback = fallback;
 	surface.eye = eye;
@@ -1071,6 +1152,9 @@ void main() {
 		lighting = painted;
 		samples = 1u;
 	} else for (uint s = 0u; s < samples; s++) {
+		// The same decision takes the same numbers every frame.
+		pt_sample = frame.info.x * samples + s;
+		state = 0u;
 		// Sun: soft shadow through a cone of its angular size.
 		float n_dot_l = dot(normal, sun);
 		if (n_dot_l > 0.0 && frame.sun_color.w > 0.5) {
@@ -1121,6 +1205,7 @@ void main() {
 		vec3 p = origin, n = normal;
 		uint path_mask = mask;
 		for (int i = 0; i < BOUNCES; i++) {
+			state = 16u + 16u * uint(i);
 			vec3 t, b;
 			basis(n, t, b);
 			float r = sqrt(random(state)), phi = 6.2831853 * random(state);
