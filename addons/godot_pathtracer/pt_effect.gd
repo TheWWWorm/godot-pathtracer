@@ -572,11 +572,11 @@ func _render_callback(_type: int, render_data: RenderData) -> void:
 	var instances := _instances
 	var frame := _frame
 	_mutex.unlock()
-	if not frame.is_empty() and int(frame.static_version) != _static_version:
-		_static_version = int(frame.static_version)
-		_statics = frame.statics
 	_apply_ops(ops)
 	if frame.is_empty(): return
+	if int(frame.static_version) != _static_version:
+		_static_version = int(frame.static_version)
+		_statics = frame.statics
 	var buffers := render_data.get_render_scene_buffers() as RenderSceneBuffersRD
 	var scene := render_data.get_render_scene_data()
 	if buffers == null or scene == null: return
@@ -647,6 +647,9 @@ func _clear_scene(full := true) -> void:
 	_group_lists.clear()
 	_steady_list.clear()
 	_steady_for = []
+	# (a new scene may count its versions from the start again)
+	_statics = []
+	_static_version = -1
 	_changed.clear()
 	_scene_stale = true
 	_dynamic_pool.clear()

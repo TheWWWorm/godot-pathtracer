@@ -122,6 +122,9 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 - Ask for `dynamic` geometry only where it will be posed or skinned: its
   acceleration structure is rebuilt on every change, as Godot 4.7 cannot
   refit one.
+- Following motion makes Godot compile its motion vector shaders the first time,
+  a freeze of a second or so: switch tracing on behind a loading screen, or set
+  `motion` to `false`.
 - Glowing lamps cost a shadow ray wherever they reach. A scene full of them
   wants a low `glow_limit`.
 - In code every pixel runs, a trace call in each of several branches costs

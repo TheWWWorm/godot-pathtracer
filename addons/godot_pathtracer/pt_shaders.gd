@@ -184,8 +184,9 @@ vec4 surface_albedo(Slot look, vec2 uv, float lod) {
 // (emission texture + emission colour) * energy.
 vec3 surface_emission(Slot look, vec2 uv, float lod) {
 	if ((look.geometry.z & SLOT_EMISSION) == 0u) return vec3(0.0);
-	vec3 tex = look.geometry.w == NO_TEXTURE ? vec3(0.0) : sample_layer(look.geometry.w, uv, lod, look.geometry.z).rgb;
-	if ((look.geometry.z & SLOT_EMISSION_MULTIPLY) != 0u) return look.emission.rgb * tex * look.emission.w;
+	bool times = (look.geometry.z & SLOT_EMISSION_MULTIPLY) != 0u;
+	vec3 tex = look.geometry.w == NO_TEXTURE ? vec3(times ? 1.0 : 0.0) : sample_layer(look.geometry.w, uv, lod, look.geometry.z).rgb;
+	if (times) return look.emission.rgb * tex * look.emission.w;
 	return (look.emission.rgb + tex) * look.emission.w;
 }
 """
@@ -1129,7 +1130,8 @@ void main() {
 	if ((frame.info.w & 4u) != 0u) {
 		// Match debug: green traced match, orange raster-normal fallback, red untraced.
 		vec3 code = !fallback ? vec3(0.1, 0.9, 0.2) : (tagged ? vec3(1.0, 0.55, 0.05) : vec3(0.9, 0.05, 0.05));
-		if (!fallback && (slots[instance_slot(primary.instance)].geometry.z & SLOT_PROXY) != 0u) code = vec3(0.2, 0.4, 1.0);
+		if (PT_REQUIRE_TAG != 0 && !tagged) code = vec3(0.9, 0.05, 0.05);
+		else if (!fallback && (slots[instance_slot(primary.instance)].geometry.z & SLOT_PROXY) != 0u) code = vec3(0.2, 0.4, 1.0);
 		imageStore(primary_out, pixel, vec4(code, 1.0));
 		imageStore(surface_out, pixel, vec4(normal, distance_to_eye));
 		if (lit) {
