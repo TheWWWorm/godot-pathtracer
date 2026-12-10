@@ -7,7 +7,8 @@ extends RefCounted
 ## Per pixel the ray program finds that surface in the traced scene, traces a
 ## soft sun shadow, one light picked by its contribution, a diffuse path and, on
 ## glossy surfaces, one reflection ray, and accumulates over frames. The filter
-## program smooths the result and relights the raster colour.
+## program smooths the result, and the composite program relights the raster
+## colour with it.
 ##
 ## A game changes the look without editing this file: "defines" overrides the
 ## tuning macros, "hooks" replaces any pt_hook_* function, and frame.user[]
@@ -37,15 +38,20 @@ layout(set = 0, binding = 0, std430) readonly buffer Frame {
 	vec4 sun_direction;     // towards the sun; w = tan of the sun's angular radius
 	vec4 sun_color;         // linear colour times energy; w = 1 while the sun shines
 	vec4 ambient;           // sky radiance (the raster's flat ambient, linear); w = residual share at the last bounce
-	uvec4 info;             // frame, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug)
+	uvec4 info;             // frame, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug, 16 motion vectors)
 	uvec4 counts;           // lights, longest history, samples per pixel, diffuse bounces
 	vec4 fog;               // linear fog colour times energy; w = density (0 = no fog)
 	vec4 tuning;            // x = sky strength, y = extra offset for fallback pixels, z = light-view gain, w = the sun's light_specular
 	vec4 sky_top;           // sky seen by reflection rays (linear): zenith rgb, w = reflection strength (0 = no reflection rays)
 	vec4 sky_horizon;       // horizon rgb, w = light-sphere radius scale in mirrors
-	vec4 limits;            // x = history cap of pixels lit from the raster's normal (skinned, moving; 0 = none), yzw reserved
+	vec4 limits;            // x = history cap of pixels lit from the raster's normal (skinned, moving; 0 = none), y = pixels a lighting sample covers each way (1 = full resolution), zw reserved
 	vec4 user[PT_USER_VEC4]; // the game's own values, read by its hooks
 } frame;
+
+// The lighting may be traced at a fraction of the picture's resolution: one
+// pixel of each SCALE x SCALE cell is lit a frame, a different one each time.
+int pt_scale() { return max(int(frame.limits.y), 1); }
+ivec2 pt_trace_size() { return (ivec2(frame.info.yz) + pt_scale() - 1) / pt_scale(); }
 """
 
 ## The traced scene snapshot, read by the ray stages.
@@ -249,11 +255,14 @@ const LIBRARY := """
 layout(location = 0) rayPayloadEXT Payload payload;
 layout(set = 1, binding = 0) uniform sampler2D depth_buffer;
 layout(set = 1, binding = 1) uniform sampler2D normal_roughness;
+// Lighting images, one texel a cell (see pt_scale).
 layout(set = 1, binding = 2, rgba16f) uniform readonly image2D previous_light;
 layout(set = 1, binding = 3, rgba16f) uniform readonly image2D previous_guide;
 layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D light_out;   // rgb lighting, a history length
-layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D guide_out;   // world normal, distance (w 0 = not traced, then x = distance)
+layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D guide_out;   // world normal, distance (w 0 = not traced)
+// Picture images, one texel a pixel.
 layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D primary_out; // traced emission of the surface
+layout(set = 1, binding = 12, rgba16f) uniform writeonly image2D surface_out; // as guide_out (where w is 0, x = distance)
 // The sun's visibility over recent frames (r), how many (g), the lights'
 // unshadowed level (b). Where it changes, the lighting history is cut short.
 layout(set = 1, binding = 7, rgba16f) uniform readonly image2D previous_sun;
@@ -264,6 +273,11 @@ layout(set = 1, binding = 9, rgba16f) uniform readonly image2D raster_color;
 // added on top of the relit colour by the composite. rgb, a = history length.
 layout(set = 1, binding = 10, rgba16f) uniform readonly image2D previous_spec;
 layout(set = 1, binding = 11, rgba16f) uniform writeonly image2D spec_out;
+// The raster's motion vectors: where the surface was last frame, less where it is (screen UV).
+layout(set = 1, binding = 13) uniform sampler2D motion;
+// The lighting's brightness squared, averaged over its history: with the average it gives the noise left.
+layout(set = 1, binding = 14, r16f) uniform readonly image2D previous_moment;
+layout(set = 1, binding = 15, r16f) uniform writeonly image2D moment_out;
 
 #define BOUNCES int(frame.counts.w)
 // Tuning: a game overrides any of these in its "defines".
@@ -299,6 +313,9 @@ layout(set = 1, binding = 11, rgba16f) uniform writeonly image2D spec_out;
 #endif
 #ifndef MIRROR_HISTORY
 #define MIRROR_HISTORY 4.0
+#endif
+#ifndef MOVING_HISTORY
+#define MOVING_HISTORY 4.0   // longest history of the light on something moving
 #endif
 #ifndef STREAK_HISTORY
 #define STREAK_HISTORY 24.0
@@ -626,12 +643,15 @@ vec3 decode_normal(vec4 encoded) {
 	return normalize(encoded.xyz * 2.0 - 1.0);
 }
 
-void untraced(ivec2 pixel, float distance_to_eye) {
-	imageStore(spec_out, pixel, vec4(0.0));
-	imageStore(light_out, pixel, vec4(0.0));
-	imageStore(guide_out, pixel, vec4(distance_to_eye, 0.0, 0.0, 0.0));
+void untraced(ivec2 pixel, ivec2 cell, bool lit, float distance_to_eye) {
+	imageStore(surface_out, pixel, vec4(distance_to_eye, 0.0, 0.0, 0.0));
 	imageStore(primary_out, pixel, vec4(0.0));
-	imageStore(sun_out, pixel, vec4(0.0));
+	if (!lit) return;
+	imageStore(spec_out, cell, vec4(0.0));
+	imageStore(light_out, cell, vec4(0.0));
+	imageStore(guide_out, cell, vec4(0.0));
+	imageStore(sun_out, cell, vec4(0.0));
+	imageStore(moment_out, cell, vec4(0.0));
 }
 
 """
@@ -668,10 +688,15 @@ const RAYGEN := """
 void main() {
 	ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
 	ivec2 size = ivec2(frame.info.yz);
+	int scale = pt_scale();
+	ivec2 cell = pixel / scale;
+	// The cell's pixel lit this frame: steps of 3, 5 or 7 visit all 4, 9 or 16.
+	int turn = int(frame.info.x * uint(scale * 2 - 1) % uint(scale * scale));
+	bool lit = scale == 1 || pixel == min(cell * scale + ivec2(turn % scale, turn / scale), size - 1);
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
 	float depth = texelFetch(depth_buffer, pixel, 0).r;
 	if (depth <= 0.0) {
-		untraced(pixel, 0.0);
+		untraced(pixel, cell, lit, 0.0);
 		return;
 	}
 	vec4 view = frame.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
@@ -720,15 +745,18 @@ void main() {
 		// Match debug: green traced match, orange raster-normal fallback, red untraced.
 		vec3 code = !fallback ? vec3(0.1, 0.9, 0.2) : (tagged ? vec3(1.0, 0.55, 0.05) : vec3(0.9, 0.05, 0.05));
 		if (!fallback && (slots[instance_slot(primary.instance)].geometry.z & SLOT_PROXY) != 0u) code = vec3(0.2, 0.4, 1.0);
-		imageStore(light_out, pixel, vec4(code, 1.0));
-		imageStore(guide_out, pixel, vec4(normal, distance_to_eye));
-		imageStore(primary_out, pixel, vec4(0.0));
-		imageStore(sun_out, pixel, vec4(0.0));
-		imageStore(spec_out, pixel, vec4(0.0));
+		imageStore(primary_out, pixel, vec4(code, 1.0));
+		imageStore(surface_out, pixel, vec4(normal, distance_to_eye));
+		if (lit) {
+			imageStore(light_out, cell, vec4(0.0));
+			imageStore(guide_out, cell, vec4(0.0));
+			imageStore(sun_out, cell, vec4(0.0));
+			imageStore(spec_out, cell, vec4(0.0));
+		}
 		return;
 	}
 	if (fallback && !tagged) {
-		untraced(pixel, distance_to_eye);
+		untraced(pixel, cell, lit, distance_to_eye);
 		return;
 	}
 	uint state = hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + frame.info.x * 26699u);
@@ -760,6 +788,8 @@ void main() {
 		origin = world + normal * (0.02 + distance_to_eye * 0.001 + frame.tuning.y);
 		mask = RAY_MATCH;
 		imageStore(primary_out, pixel, vec4(0.0));
+		imageStore(surface_out, pixel, vec4(normal, distance_to_eye));
+		if (!lit) return;
 	} else {
 		surface.slot = instance_slot(primary.instance);
 		Slot look = slots[surface.slot];
@@ -775,6 +805,8 @@ void main() {
 		surface.geometric_normal = primary.normal;
 		float facing = dot(normal, primary.normal);
 		if (facing < 0.0) normal = normalize(normal - 2.0 * facing * primary.normal);
+		imageStore(surface_out, pixel, vec4(normal, distance_to_eye));
+		if (!lit) return;
 		surface.normal = normal;
 		surface.distance = primary.distance;
 		surface.position = eye + view_direction * primary.distance;
@@ -905,12 +937,23 @@ void main() {
 	// Temporal accumulation, reprojected through the previous camera and
 	// rejected where the surface there differs (moved, uncovered).
 	vec4 clip = frame.previous_view_projection * vec4(world, 1.0);
+	vec2 before = clip.xy / clip.w * 0.5 + 0.5;
+	// A surface that moved by itself, or bent, was where the raster's motion vector says.
+	bool moving = false;
+	if ((frame.info.w & 16u) != 0u) {
+		vec2 moved = texelFetch(motion, pixel, 0).xy;
+		if (all(greaterThan(abs(moved + 1.0), vec2(1e-6)))) {
+			moving = length((uv + moved - before) * vec2(size)) > 0.5;
+			before = uv + moved;
+		}
+	}
 	float history = 0.0;
+	float moment = 0.0;
 	vec3 previous = vec3(0.0);
 	vec4 sun_sum = vec4(0.0);
 	vec4 spec_sum = vec4(0.0);
 	if (clip.w > 0.0 && (frame.info.w & 1u) == 0u) {
-		vec2 at = (clip.xy / clip.w * 0.5 + 0.5) * vec2(size) - 0.5;
+		vec2 at = before * vec2(size) / float(scale) - 0.5;
 		ivec2 base = ivec2(floor(at));
 		vec2 f = at - vec2(base);
 		float expected = length(world - frame.previous_camera_position.xyz);
@@ -918,7 +961,7 @@ void main() {
 		vec4 sum = vec4(0.0);
 		for (int i = 0; i < 4; i++) {
 			ivec2 q = base + ivec2(i & 1, i >> 1);
-			if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) continue;
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pt_trace_size()))) continue;
 			vec4 guide = imageLoad(previous_guide, q);
 			if (guide.w == 0.0) continue;
 			if (abs(guide.w - expected) > 0.03 * expected + 0.05 || dot(guide.xyz, normal) < 0.85) continue;
@@ -926,6 +969,7 @@ void main() {
 			sum += imageLoad(previous_light, q) * w;
 			sun_sum += imageLoad(previous_sun, q) * w;
 			spec_sum += imageLoad(previous_spec, q) * w;
+			moment += imageLoad(previous_moment, q).r * w;
 			total += w;
 		}
 		if (total > 0.05) {
@@ -934,6 +978,7 @@ void main() {
 			history = sum.a;
 			sun_sum /= total;
 			spec_sum /= total;
+			moment /= total;
 		}
 	}
 	// A shadow arrived or left: the old light no longer holds here.
@@ -948,40 +993,140 @@ void main() {
 	if (sun_sum.a > 0.5 && effect_change > EFFECT_CHANGE) history = min(history, effect_change > 2.0 * EFFECT_CHANGE ? 1.0 : EFFECT_CHANGE_HISTORY);
 	if (sun_now >= 0.0) {
 		sun_frames = min(sun_frames + 1.0, SUN_HISTORY);
-		imageStore(sun_out, pixel, vec4(mix(sun_seen_before, sun_now, 1.0 / sun_frames), sun_frames, effect_now, 1.0));
+		imageStore(sun_out, cell, vec4(mix(sun_seen_before, sun_now, 1.0 / sun_frames), sun_frames, effect_now, 1.0));
 	} else {
-		imageStore(sun_out, pixel, vec4(0.0, 0.0, effect_now, 1.0));
+		imageStore(sun_out, cell, vec4(0.0, 0.0, effect_now, 1.0));
 	}
 	// Reflections move with the view (parallax), so their history is short; it is cut with the light's.
 	float spec_history = min(min(spec_sum.a, history) + 1.0, roughness < 0.1 ? MIRROR_HISTORY : (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY));
-	imageStore(spec_out, pixel, vec4(mix(spec_sum.rgb, spec_now, 1.0 / spec_history), spec_history));
+	imageStore(spec_out, cell, vec4(mix(spec_sum.rgb, spec_now, 1.0 / spec_history), spec_history));
 	// Skinned characters (fallback pixels) move under their light: a short history, so their lighting
 	// keeps up with them instead of trailing.
 	if (fallback && frame.limits.x > 0.0) history = min(history, frame.limits.x - 1.0);
+	// So does a surface on the move: the light it passes through changes.
+	if (moving) history = min(history, MOVING_HISTORY - 1.0);
 	history = min(history + 1.0, float(frame.counts.y));
 	vec3 result = mix(previous, lighting, 1.0 / history);
-	imageStore(light_out, pixel, vec4(result, history));
-	imageStore(guide_out, pixel, vec4(normal, distance_to_eye));
+	imageStore(light_out, cell, vec4(result, history));
+	float bright = dot(lighting, vec3(0.299, 0.587, 0.114));
+	imageStore(moment_out, cell, vec4(mix(moment, bright * bright, 1.0 / history)));
+	imageStore(guide_out, cell, vec4(normal, distance_to_eye));
 }
 """
 
-## Edge-aware a-trous smoothing of the lighting; the last pass relights the
-## raster colour: albedo * traced + emission + specular, then the fog the
-## raster left out under the contract.
+## Smooths the lighting, one step of an edge-aware a-trous blur a pass. How
+## far it blurs brightness differences follows the noise left in them: the
+## first pass works that out from the history (or, where that is short, from
+## the pixels around) and each pass hands what it leaves to the next, in alpha.
+## (After SVGF, Schied et al. 2017.)
 const FILTER := """
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0, rgba16f) uniform readonly image2D source;
 layout(set = 1, binding = 1, rgba16f) uniform readonly image2D guide;
 layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D target;
+layout(set = 1, binding = 3, r16f) uniform readonly image2D moment;
+layout(push_constant, std430) uniform Push {
+	int step;
+	int first;
+	int pad1;
+	int pad2;
+} push;
+
+#ifndef FILTER_STRENGTH
+#define FILTER_STRENGTH 3.0   // how many times the noise left a difference may be and still be blurred
+#endif
+
+const float KERNEL[3] = float[](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
+const vec3 LUMINANCE = vec3(0.299, 0.587, 0.114);
+
+float alike(vec4 a, vec4 b, float reach) {
+	return pow(max(dot(a.xyz, b.xyz), 0.0), 32.0) * exp(-abs(a.w - b.w) / (0.01 * b.w * reach + 0.02));
+}
+
+// How much a pixel's brightness still wavers (variance of the average).
+float noise(ivec2 pixel, ivec2 size, vec4 g, vec4 center) {
+	float frames = max(center.a, 1.0);
+	float l = dot(center.rgb, LUMINANCE);
+	float m1 = l, m2 = imageLoad(moment, pixel).r, total = 1.0;
+	if (frames < 6.0) {
+		// Too few frames to tell: compare with the pixels around.
+		for (int y = -2; y <= 2; y++) {
+			for (int x = -2; x <= 2; x++) {
+				if (x == 0 && y == 0) continue;
+				ivec2 q = pixel + ivec2(x, y);
+				if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+				vec4 gq = imageLoad(guide, q);
+				if (gq.w == 0.0) continue;
+				float w = alike(gq, g, 2.0);
+				float lq = dot(imageLoad(source, q).rgb, LUMINANCE);
+				m1 += lq * w;
+				m2 += imageLoad(moment, q).r * w;
+				total += w;
+			}
+		}
+	}
+	m1 /= total;
+	m2 /= total;
+	return max(m2 - m1 * m1, 0.0) / frames;
+}
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = pt_trace_size();
+	if (pixel.x >= size.x || pixel.y >= size.y) return;
+	vec4 g = imageLoad(guide, pixel);
+	vec4 center = imageLoad(source, pixel);
+	if (g.w == 0.0) {
+		imageStore(target, pixel, vec4(center.rgb, 0.0));
+		return;
+	}
+	float l = dot(center.rgb, LUMINANCE);
+	// The noise at a pixel is itself noisy: average it over its neighbours.
+	float wavering = 0.0, around = 0.0;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
+			vec4 gq = imageLoad(guide, q);
+			if (gq.w == 0.0) continue;
+			float w = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+			vec4 cq = imageLoad(source, q);
+			wavering += (push.first != 0 ? noise(q, size, gq, cq) : cq.a) * w;
+			around += w;
+		}
+	}
+	wavering /= max(around, 1.0);
+	float own = push.first != 0 ? noise(pixel, size, g, center) : center.a;
+	float sigma = FILTER_STRENGTH * sqrt(wavering) + 0.01 * (l + 0.02);
+	vec3 sum = vec3(0.0);
+	float total = 0.0, spread = 0.0;
+	for (int y = -2; y <= 2; y++) {
+		for (int x = -2; x <= 2; x++) {
+			ivec2 q = pixel + ivec2(x, y) * push.step;
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+			vec4 gq = imageLoad(guide, q);
+			if (gq.w == 0.0) continue;
+			vec4 c = imageLoad(source, q);
+			float w = KERNEL[abs(x)] * KERNEL[abs(y)] * alike(gq, g, float(push.step));
+			w *= exp(-abs(dot(c.rgb, LUMINANCE) - l) / sigma);
+			sum += c.rgb * w;
+			spread += w * w * (push.first != 0 ? own : c.a);
+			total += w;
+		}
+	}
+	imageStore(target, pixel, total > 1e-4 ? vec4(sum / total, spread / (total * total)) : vec4(center.rgb, own));
+}
+"""
+
+## Relights the raster colour at the picture's own resolution: albedo * traced
+## + emission + specular, then the fog the raster left out under the contract.
+const COMPOSITE := """
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 1, binding = 0, rgba16f) uniform readonly image2D light;
+layout(set = 1, binding = 1, rgba16f) uniform readonly image2D guide;
+layout(set = 1, binding = 2, rgba16f) uniform readonly image2D surface;
 layout(set = 1, binding = 3, rgba16f) uniform image2D color;
 layout(set = 1, binding = 4, rgba16f) uniform readonly image2D primary_surface;
 layout(set = 1, binding = 5, rgba16f) uniform readonly image2D specular;
-layout(push_constant, std430) uniform Push {
-	int step;
-	int last;
-	int pad0;
-	int pad1;
-} push;
 
 #ifndef SPEC_BLUR_X
 #define SPEC_BLUR_X 1
@@ -993,8 +1138,6 @@ layout(push_constant, std430) uniform Push {
 #define SPEC_ROLLOFF 1.5   // highlights roll off instead of burning out; 0 = off
 #endif
 
-const float KERNEL[3] = float[](3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0);
-
 // Godot's exponential depth fog (scene_forward_clustered: fog_process).
 vec3 fogged(vec3 c, float d) {
 	if (frame.fog.w <= 0.0 || d <= 0.0) return c;
@@ -1002,53 +1145,51 @@ vec3 fogged(vec3 c, float d) {
 	return mix(c, frame.fog.rgb, amount);
 }
 
+// The lighting of a pixel whose cell lit another one: from the cells around
+// it, by how near they are and how like its surface theirs is.
+vec3 upsampled(ivec2 pixel, vec4 g) {
+	int scale = pt_scale();
+	ivec2 size = pt_trace_size();
+	vec2 at = (vec2(pixel) + 0.5) / float(scale) - 0.5;
+	ivec2 base = ivec2(floor(at + 0.5));
+	vec3 sum = vec3(0.0), nearest = vec3(0.0);
+	float total = 0.0, best = 1e9;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			ivec2 q = base + ivec2(x, y);
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+			vec4 gq = imageLoad(guide, q);
+			if (gq.w == 0.0) continue;
+			vec3 c = imageLoad(light, q).rgb;
+			vec2 away = abs(vec2(q) - at);
+			float unlike = abs(gq.w - g.w) / (0.01 * g.w + 0.02) + 4.0 * (1.0 - dot(gq.xyz, g.xyz));
+			float w = max(1.2 - away.x, 0.0) * max(1.2 - away.y, 0.0) * exp(-unlike) * pow(max(dot(gq.xyz, g.xyz), 0.0), 16.0);
+			sum += c * w;
+			total += w;
+			if (unlike < best) { best = unlike; nearest = c; }
+		}
+	}
+	return total > 1e-3 ? sum / total : nearest;
+}
+
 void main() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = ivec2(frame.info.yz);
 	if (pixel.x >= size.x || pixel.y >= size.y) return;
-	vec4 g = imageLoad(guide, pixel);
-	vec4 center = imageLoad(source, pixel);
-	bool debug = (frame.info.w & 4u) != 0u;
-	if (g.w == 0.0) {
-		if (push.last == 0) imageStore(target, pixel, center);
-		else if ((frame.info.w & 2u) != 0u) imageStore(color, pixel, vec4(0.02, 0.02, 0.03, 1.0));  // untraced
-		else if (g.x > 0.0) {
-			vec4 c = imageLoad(color, pixel);
-			imageStore(color, pixel, vec4(fogged(c.rgb, g.x), c.a));
-		}
-		return;
-	}
-	vec3 filtered = center.rgb;
-	if (!debug) {
-		float d = g.w;
-		float luminance = dot(center.rgb, vec3(0.299, 0.587, 0.114));
-		float sigma = 0.3 * (luminance + 0.02) * mix(4.0, 1.0, clamp(center.a / 16.0, 0.0, 1.0));
-		vec3 sum = vec3(0.0);
-		float total = 0.0;
-		for (int y = -2; y <= 2; y++) {
-			for (int x = -2; x <= 2; x++) {
-				ivec2 q = pixel + ivec2(x, y) * push.step;
-				if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) continue;
-				vec4 gq = imageLoad(guide, q);
-				if (gq.w == 0.0) continue;
-				vec3 s = imageLoad(source, q).rgb;
-				float w = KERNEL[abs(x)] * KERNEL[abs(y)];
-				w *= pow(max(dot(gq.xyz, g.xyz), 0.0), 32.0);
-				w *= exp(-abs(gq.w - d) / (0.01 * d * float(push.step) + 0.02));
-				w *= exp(-abs(dot(s, vec3(0.299, 0.587, 0.114)) - luminance) / sigma);
-				sum += s * w;
-				total += w;
-			}
-		}
-		filtered = total > 0.0 ? sum / total : center.rgb;
-	}
-	if (push.last == 0) {
-		imageStore(target, pixel, vec4(filtered, center.a));
-		return;
-	}
+	vec4 g = imageLoad(surface, pixel);
 	vec4 c = imageLoad(color, pixel);
-	if (debug) c.rgb = filtered;
-	else if ((frame.info.w & 2u) != 0u) c.rgb = filtered * frame.tuning.z;  // lighting view
+	if (g.w == 0.0) {
+		if ((frame.info.w & 2u) != 0u) imageStore(color, pixel, vec4(0.02, 0.02, 0.03, 1.0));  // untraced
+		else if (g.x > 0.0) imageStore(color, pixel, vec4(fogged(c.rgb, g.x), c.a));
+		return;
+	}
+	if ((frame.info.w & 4u) != 0u) {
+		imageStore(color, pixel, vec4(imageLoad(primary_surface, pixel).rgb, c.a));
+		return;
+	}
+	int scale = pt_scale();
+	vec3 filtered = scale == 1 ? imageLoad(light, pixel).rgb : upsampled(pixel, g);
+	if ((frame.info.w & 2u) != 0u) c.rgb = filtered * frame.tuning.z;  // lighting view
 	else {
 		// The raster drew albedo (decals included) plus emission: split the
 		// emission off by the traced surface's own, relight the rest.
@@ -1057,14 +1198,17 @@ void main() {
 		// Reflections: a small edge-aware blur over their short history.
 		vec3 spec = vec3(0.0);
 		float spec_total = 0.0;
+		ivec2 cell = pixel / scale;
+		vec2 at = (vec2(pixel) + 0.5) / float(scale) - 0.5;
 		for (int y = -SPEC_BLUR_Y; y <= SPEC_BLUR_Y; y++) {
 			for (int x = -SPEC_BLUR_X; x <= SPEC_BLUR_X; x++) {
-				ivec2 q = pixel + ivec2(x, y);
-				if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) continue;
+				ivec2 q = cell + ivec2(x, y);
+				if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pt_trace_size()))) continue;
 				vec4 gq = imageLoad(guide, q);
 				if (gq.w == 0.0) continue;
-				float w = (x == 0 && y == 0 ? 1.0 : 0.5) * pow(max(dot(gq.xyz, g.xyz), 0.0), 16.0)
-					* exp(-abs(gq.w - g.w) / (0.01 * g.w + 0.02));
+				vec2 away = vec2(q) - at;
+				float w = scale == 1 ? (x == 0 && y == 0 ? 1.0 : 0.5) : exp(-dot(away, away));
+				w *= pow(max(dot(gq.xyz, g.xyz), 0.0), 16.0) * exp(-abs(gq.w - g.w) / (0.01 * g.w + 0.02));
 				spec += imageLoad(specular, q).rgb * w;
 				spec_total += w;
 			}
@@ -1083,6 +1227,6 @@ static func sources(setup: Dictionary) -> Dictionary:
 	var head := "#version 460\n"
 	var defines := "#define PT_USER_VEC4 %d\n%s\n" % [maxi(int(setup.get("user_vec4", 0)), 1), setup.get("defines", "")]
 	var ray_head := head + "#extension GL_EXT_ray_tracing : require\n" + defines + FRAME + SCENE
-	return {"expand": EXPAND, "skin": SKIN, "filter": head + defines + FRAME + FILTER,
+	return {"expand": EXPAND, "skin": SKIN, "filter": head + defines + FRAME + FILTER, "composite": head + defines + FRAME + COMPOSITE,
 		"raygen": ray_head + LIBRARY + String(setup.get("hooks", "")) + "\n" + DEFAULT_HOOKS + RAYGEN,
 		"closest_hit": ray_head + CLOSEST_HIT, "miss": ray_head + MISS}

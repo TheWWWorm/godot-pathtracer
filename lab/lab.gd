@@ -7,6 +7,7 @@ extends Node3D
 ##   godot --path . --fixed-fps 60 -- --check          run the checks, then quit
 ##   godot --path . --fixed-fps 60 -- --check --update save new reference images
 ##   godot --path . --fixed-fps 60 -- --fail=prepare   the fallback check (also resize, compile)
+##   godot --path . --fixed-fps 60 -- --features       how well each feature does its job
 ##   godot --path . --fixed-fps 60 -- --budget         a scene too big for its budget
 ##
 ## Prints CHECK lines; exit code 0 when all passed. Images go to lab/out.
@@ -32,6 +33,9 @@ var _check := false
 var _update := false
 var _fail := ""
 var _budget := false
+var _features := false
+## Set while a check drives the moving things itself.
+var _driven := false
 var _failures := 0
 var _ended := false
 
@@ -40,18 +44,21 @@ func _ready() -> void:
 		if arg == "--check": _check = true
 		elif arg == "--update": _update = true
 		elif arg == "--budget": _budget = true
+		elif arg == "--features": _features = true
 		elif arg.begins_with("--fail="): _fail = arg.get_slice("=", 1)
 	_build()
 	_tracer = Tracer.new()
 	add_child(_tracer)
 	if _fail != "": _run_fallback()
 	elif _budget: _run_budget()
+	elif _features: _run_features()
 	elif _check: _run_checks()
 	else: _tracer.start(self, _camera, _environment, _sun)
 
 func _process(delta: float) -> void:
+	if _driven: return
 	# The checks need one picture: their scene moves for a second, then holds.
-	_time = minf(_time + delta, 1.0) if _check or _budget or _fail != "" else _time + delta
+	_time = minf(_time + delta, 1.0) if _check or _budget or _features or _fail != "" else _time + delta
 	_box.position.x = -0.6 + 0.8 * sin(_time * 1.5)
 	_skeleton.set_bone_pose_rotation(1, Quaternion(Vector3.FORWARD, 0.8 * sin(_time * 1.2)))
 	_blob.set_blend_shape_value(0, 0.5 + 0.5 * sin(_time * 2.0))
@@ -118,6 +125,87 @@ func _run_checks() -> void:
 	var after := await _shot("raster_after")
 	_result("stopping restores the raster", _difference(raster, after) < 0.05, "mean %.3f of 255" % _difference(raster, after))
 	_finish()
+
+# How far pictures are from a converged one (MEASURE lines), in 255ths.
+func _run_features() -> void:
+	await _frames(90)
+	_tracer.start(self, _camera, _environment, _sun, {"motion": not "--no-motion" in OS.get_cmdline_user_args()})
+	if not await _traced(10):
+		_finish()
+		return
+	await _measure_still()
+	await _measure_motion()
+	_finish()
+
+## The picture with the noise gone: many samples over a long history.
+func _converged(label: String) -> Image:
+	var kept := [_tracer.samples, _tracer.history, _tracer.resolution_scale]
+	_tracer.samples = 8
+	_tracer.history = 4000
+	_tracer.resolution_scale = 1
+	_tracer.reset_history()
+	await _traced(160)
+	var image := await _shot(label)
+	_tracer.samples = kept[0]
+	_tracer.history = kept[1]
+	_tracer.resolution_scale = kept[2]
+	_tracer.reset_history()
+	return image
+
+func _measure_still() -> void:
+	var goal := await _converged("goal_still")
+	for scale: int in [1, 2, 3]:
+		_tracer.resolution_scale = scale
+		_tracer.reset_history()
+		await _traced(6)
+		var early := _difference(goal, await _shot("still%d_early" % scale))
+		await _traced(60)
+		var settled := _difference(goal, await _shot("still%d" % scale))
+		var gpu := await _gpu_time()
+		print("MEASURE still, 1/%d resolution: %.2f after 6 frames, %.2f settled, %.2f ms" % [scale, early, settled, gpu])
+		_result("1/%d resolution is close to the converged picture" % scale, settled < [1.0, 1.4, 1.8][scale - 1], "%.2f" % settled)
+	_tracer.resolution_scale = 1
+
+## A box sliding and turning, and a bending pole: their light must keep up with
+## them, without noise.
+func _measure_motion() -> void:
+	_driven = true
+	var from := _box.position
+	for speed: float in [0.05, 0.015]:
+		for i in 60:
+			_box.position = Vector3(0.35 - (60 - i) * speed, 0.3, 0.9)
+			_box.rotation.y = i * speed * 0.6
+			_skeleton.set_bone_pose_rotation(1, Quaternion(Vector3.FORWARD, -0.6 + i * speed * 0.4))
+			await get_tree().process_frame
+		var moving := await _shot("moving")
+		var goal := await _converged("goal_moving")
+		print("MEASURE moving %.1f m/s: %.2f on the box, %.2f on the pole, %.2f everywhere" % [speed * 60.0,
+			_difference_in(goal, moving, _area_of(_box)), _difference_in(goal, moving, _area_of(_skeleton.get_child(0))), _difference(goal, moving)])
+	_box.position = from
+	_box.rotation = Vector3.ZERO
+	_driven = false
+
+## Where an object is on screen.
+func _area_of(node: MeshInstance3D) -> Rect2i:
+	var box := node.get_aabb()
+	var area := Rect2(_camera.unproject_position(node.global_transform * box.get_endpoint(0)), Vector2.ZERO)
+	for i in 8: area = area.expand(_camera.unproject_position(node.global_transform * box.get_endpoint(i)))
+	return Rect2i(area).intersection(Rect2i(Vector2i.ZERO, get_viewport().get_visible_rect().size))
+
+func _difference_in(a: Image, b: Image, area: Rect2i) -> float:
+	return _difference(a.get_region(area), b.get_region(area))
+
+## Milliseconds of GPU time the tracer takes, the best of several frames.
+func _gpu_time() -> float:
+	var rd := RenderingServer.get_rendering_device()
+	var best := 1e9
+	for frame in 20:
+		await get_tree().process_frame
+		var from := -1
+		for i in rd.get_captured_timestamps_count():
+			if rd.get_captured_timestamp_name(i) == "PT begin": from = rd.get_captured_timestamp_gpu_time(i)
+			elif rd.get_captured_timestamp_name(i) == "PT end" and from >= 0: best = minf(best, (rd.get_captured_timestamp_gpu_time(i) - from) / 1000000.0)
+	return best
 
 ## What does not fit keeps raster light, and is taken in once there is room.
 func _run_budget() -> void:

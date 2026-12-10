@@ -25,6 +25,8 @@ signal failed(reason: String)
 var samples := 1
 var bounces := 2
 var history := 24
+## Pixels a lighting sample covers each way: 2 traces a quarter of the rays.
+var resolution_scale := 1
 var view_flags := 0
 var light_size := 0.1
 ## Sky radiance for rays that escape (linear); null = the environment's ambient.
@@ -98,6 +100,10 @@ func stop() -> void:
 
 func _exit_tree() -> void:
 	stop()
+
+## Drops the lighting gathered so far (after a cut, say).
+func reset_history() -> void:
+	if _effect != null: _effect.reset_history()
 
 ## Whether the tracer has taken over the lighting.
 func is_tracing() -> bool:
@@ -296,4 +302,4 @@ func _frame() -> Dictionary:
 		"tuning": Vector4(1.0, 0.0, 0.5, _sun.light_specular if sun_on else 0.0),
 		"sky_top": Vector4(ambient.r, ambient.g, ambient.b, reflections),
 		"sky_horizon": Vector4(ambient.r, ambient.g, ambient.b, 1.0),
-		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags}
+		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale}

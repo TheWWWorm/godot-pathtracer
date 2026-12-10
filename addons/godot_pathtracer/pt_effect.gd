@@ -1,6 +1,6 @@
 extends CompositorEffect
 ## The render-thread half of the path tracer: owns every GPU resource and runs
-## the passes (skin, expand, BLAS/TLAS, trace, a-trous filter and composite) at
+## the passes (skin, expand, BLAS/TLAS, trace, a-trous filter, composite) at
 ## EFFECT_CALLBACK_TYPE_POST_OPAQUE on the camera whose Compositor holds it.
 ##
 ## Nothing here knows a game. Make one with a setup, put it in a camera's
@@ -12,6 +12,7 @@ extends CompositorEffect
 ##   vertices, corners, objects  geometry budget
 ##   lights                      light budget
 ##   layer_size, layers          texture array (square RGBA8 layers)
+##   motion                      false to do without the raster's motion vectors
 ##   nearest                     true for nearest texels (pixel art), else linear
 ##
 ## ops, in order:
@@ -36,6 +37,8 @@ const Ranges := preload("pt_ranges.gd")
 const SLOT_BYTES := 64
 const LIGHT_FLOATS := 16
 const MAX_GROUPS := 65535
+const CELL_IMAGES: Array[String] = ["light0", "light1", "guide0", "guide1", "filter0", "filter1", "sun0", "sun1", "specular0", "specular1", "moment0", "moment1"]
+const PIXEL_IMAGES: Array[String] = ["primary", "surface"]
 const DOUBLE_SIDED := RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT
 ## Callbacks between geometry rebuilds that pack a fragmented budget.
 const REBUILD_INTERVAL := 120
@@ -112,6 +115,8 @@ var _trace_shader := RID()
 var _trace_pipeline := RID()
 var _filter_shader := RID()
 var _filter_pipeline := RID()
+var _composite_shader := RID()
+var _composite_pipeline := RID()
 var _source := RID()
 var _source_uv := RID()
 var _indices := RID()
@@ -128,8 +133,9 @@ var _tlas := RID()
 var _sbt := RID()
 var _hit_range := 0
 var _tlas_capacity := 0
-var _images: Array[RID] = []   # light 0/1, guide 0/1, filter 0/1, primary surface, sun 0/1, specular 0/1
+var _images := {}   # name -> RID: the two frames of each history as name0 and name1
 var _size := Vector2i.ZERO
+var _scale := 1
 var _parity := 0
 var _frame_number := 0
 var _previous_view_projection := Projection.IDENTITY
@@ -164,6 +170,7 @@ var _dynamic_pool := []
 func _init(setup := {}) -> void:
 	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_OPAQUE
 	needs_normal_roughness = true
+	needs_motion_vectors = bool(setup.get("motion", true))
 	enabled = false
 	_vertex_capacity = int(setup.get("vertices", _vertex_capacity))
 	_corner_capacity = int(setup.get("corners", _corner_capacity))
@@ -341,7 +348,7 @@ func _compile_programs() -> void:
 	var compiled := {}
 	var device := RenderingServer.get_rendering_device()
 	if device != null:
-		for program: String in ["expand", "skin", "filter"]:
+		for program: String in ["expand", "skin", "filter", "composite"]:
 			var source := RDShaderSource.new()
 			source.language = RenderingDevice.SHADER_LANGUAGE_GLSL
 			source.source_compute = _sources[program]
@@ -393,13 +400,15 @@ func _prepare() -> bool:
 	_expand_shader = _create(programs.get("expand"), compute, "PT expand")
 	_skin_shader = _create(programs.get("skin"), compute, "PT skin")
 	_filter_shader = _create(programs.get("filter"), compute, "PT filter")
+	_composite_shader = _create(programs.get("composite"), compute, "PT composite")
 	_trace_shader = _create(programs.get("trace"), [RenderingDevice.SHADER_STAGE_RAYGEN,
 		RenderingDevice.SHADER_STAGE_CLOSEST_HIT, RenderingDevice.SHADER_STAGE_MISS], "PT trace")
-	for shader: RID in [_expand_shader, _skin_shader, _filter_shader, _trace_shader]:
+	for shader: RID in [_expand_shader, _skin_shader, _filter_shader, _composite_shader, _trace_shader]:
 		if not shader.is_valid(): return false
 	_expand_pipeline = _rd.compute_pipeline_create(_expand_shader)
 	_skin_pipeline = _rd.compute_pipeline_create(_skin_shader)
 	_filter_pipeline = _rd.compute_pipeline_create(_filter_shader)
+	_composite_pipeline = _rd.compute_pipeline_create(_composite_shader)
 	var program := RDPipelineShader.new()
 	program.shader = _trace_shader
 	var group := RDHitGroup.new()
@@ -440,7 +449,7 @@ func _prepare() -> bool:
 	sampler.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
 	_sampler = _rd.sampler_create(sampler)
 	_nearest = _rd.sampler_create(RDSamplerState.new())
-	for rid: RID in [_expand_pipeline, _skin_pipeline, _filter_pipeline, _source, _source_uv, _indices, _corner_uv, _jobs,
+	for rid: RID in [_expand_pipeline, _skin_pipeline, _filter_pipeline, _composite_pipeline, _source, _source_uv, _indices, _corner_uv, _jobs,
 			_corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sampler, _nearest]:
 		if not rid.is_valid(): return false
 	return true
@@ -454,27 +463,31 @@ func _create(spirv: RDShaderSPIRV, stages: Array, label: String) -> RID:
 			return RID()
 	return _rd.shader_create_from_spirv(spirv, label)
 
-## The eleven internal-size images. False, with none kept, when any could not be made.
-func _resize(size: Vector2i) -> bool:
-	for rid in _images: if rid.is_valid(): _rd.free_rid(rid)
-	_images.clear()
-	_size = Vector2i.ZERO
+## The images: the lighting's at one texel every `scale` pixels, the picture's
+## at its own size. False, with none kept, when any could not be made.
+func _resize(size: Vector2i, scale: int) -> bool:
+	_free_images()
 	var format := RDTextureFormat.new()
-	format.width = size.x
-	format.height = size.y
-	format.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
 	format.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
-	for i in 11:
+	for image_name: String in CELL_IMAGES + PIXEL_IMAGES:
+		var cells := (size + Vector2i(scale - 1, scale - 1)) / scale if image_name in CELL_IMAGES else size
+		format.format = RenderingDevice.DATA_FORMAT_R16_SFLOAT if image_name.begins_with("moment") else RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+		format.width = cells.x
+		format.height = cells.y
 		var image := _rd.texture_create(format, RDTextureView.new())
+		if image.is_valid(): _images[image_name] = image
 		if not image.is_valid() or _rd.texture_clear(image, Color(0, 0, 0, 0), 0, 1, 0, 1) != OK:
-			if image.is_valid(): _rd.free_rid(image)
-			for made in _images: _rd.free_rid(made)
-			_images.clear()
+			_free_images()
 			return false
-		_images.append(image)
 	_size = size
+	_scale = scale
 	history_reset = true
 	return true
+
+func _free_images() -> void:
+	for rid: RID in _images.values(): _rd.free_rid(rid)
+	_images.clear()
+	_size = Vector2i.ZERO
 
 # -- per frame ------------------------------------------------------------------
 
@@ -498,7 +511,8 @@ func _render_callback(_type: int, render_data: RenderData) -> void:
 	if buffers == null or scene == null: return
 	var size := buffers.get_internal_size()
 	if size.x <= 0 or size.y <= 0: return
-	if size != _size and (test_failure == "resize" or not _resize(size)):
+	var scale := clampi(int(frame.get("scale", 1)), 1, 4)
+	if (size != _size or scale != _scale) and (test_failure == "resize" or not _resize(size, scale)):
 		_fail("the %d×%d images could not be created" % [size.x, size.y])
 		return
 	var started := Time.get_ticks_usec()
@@ -811,13 +825,15 @@ func _describe(entries: Array, pool: Array = []) -> Array[RDAccelerationStructur
 ##   lights          PackedFloat32Array, 16 a light (pt_scene.gd light records)
 ##   history, samples, bounces
 ##   fog, tuning, sky_top, sky_horizon, limits, view_flags, user   optional
-func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i) -> void:
+##   filter_passes   smoothing steps, each twice as wide as the last (default 4)
+##   scale           pixels a lighting sample covers each way: 1 (default) to 4
+func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, moves: bool) -> void:
 	var camera := scene.get_cam_transform()
 	# The camera projection carries the renderer's depth correction
 	# (get_ray_projection lacks it, and every primary ray would miss).
 	var projection := scene.get_cam_projection()
 	var view_projection := projection * Projection(camera.affine_inverse())
-	var flags := (1 if history_reset else 0) | int(frame.get("view_flags", 0))
+	var flags := (1 if history_reset else 0) | int(frame.get("view_flags", 0)) | (16 if moves else 0)
 	history_reset = false
 	var data := PackedByteArray()
 	data.resize(_frame_bytes)
@@ -838,7 +854,9 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i) -> 
 	at = _put4(data, at, frame.get("tuning", Vector4(1.0, 0.0, 0.5, 1.0)))
 	at = _put4(data, at, frame.get("sky_top", Vector4.ZERO))
 	at = _put4(data, at, frame.get("sky_horizon", Vector4(0.0, 0.0, 0.0, 1.0)))
-	at = _put4(data, at, frame.get("limits", Vector4.ZERO))
+	var limits: Vector4 = frame.get("limits", Vector4.ZERO)
+	limits.y = _scale
+	at = _put4(data, at, limits)
 	var user: Array = frame.get("user", [])
 	for i in _user_vec4: at = _put4(data, at, user[i] if i < user.size() else Vector4.ZERO)
 	assert(at == _frame_bytes)
@@ -848,7 +866,9 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i) -> 
 	_frame_number += 1
 
 func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictionary, size: Vector2i) -> void:
-	_write_frame(scene, frame, size)
+	# Only once the renderer has made them (the first frame may come without).
+	var moves := needs_motion_vectors and buffers.has_texture("render_buffers", "velocity")
+	_write_frame(scene, frame, size, moves)
 	var albedo := RDUniform.new()
 	albedo.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
 	albedo.binding = 5
@@ -864,15 +884,17 @@ func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictio
 	var previous := _parity
 	var current := 1 - _parity
 	_parity = current
-	var light: Array[RID] = [_images[0], _images[1]]
-	var guide: Array[RID] = [_images[2], _images[3]]
+	var was := str(previous)
+	var now := str(current)
 	var depth := _sampled(0, buffers.get_depth_layer(0), _nearest)
 	var normal := _sampled(1, buffers.get_texture("forward_clustered", "normal_roughness"), _nearest)
-	var trace_set: Array[RDUniform] = [depth, normal, _image(2, light[previous]), _image(3, guide[previous]),
-		_image(4, light[current]), _image(5, guide[current]), _image(6, _images[6]),
-		_image(7, _images[7 + previous]), _image(8, _images[7 + current]), _image(9, buffers.get_color_layer(0)),
-		_image(10, _images[9 + previous]), _image(11, _images[9 + current])]
-	var groups := Vector3i((size.x + 7) / 8, (size.y + 7) / 8, 1)
+	var color := buffers.get_color_layer(0)
+	var trace_set: Array[RDUniform] = [depth, normal, _image(2, _images["light" + was]), _image(3, _images["guide" + was]),
+		_image(4, _images["light" + now]), _image(5, _images["guide" + now]), _image(6, _images.primary),
+		_image(7, _images["sun" + was]), _image(8, _images["sun" + now]), _image(9, color),
+		_image(10, _images["specular" + was]), _image(11, _images["specular" + now]), _image(12, _images.surface),
+		_sampled(13, buffers.get_velocity_layer(0) if moves else buffers.get_depth_layer(0), _nearest),
+		_image(14, _images["moment" + was]), _image(15, _images["moment" + now])]
 	var rays := _rd.raytracing_list_begin()
 	_rd.raytracing_list_bind_raytracing_pipeline(rays, _trace_pipeline)
 	_rd.raytracing_list_bind_uniform_set(rays, UniformSetCacheRD.get_cache(_trace_shader, 0, common), 0)
@@ -882,18 +904,27 @@ func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictio
 	_rd.capture_timestamp("PT traced")
 
 	var frame_only: Array[RDUniform] = [frame_uniform]
-	var color := buffers.get_color_layer(0)
-	var passes := [[light[current], _images[4], 1, 0], [_images[4], _images[5], 2, 0], [_images[5], _images[4], 4, 1]]
-	for step: Array in passes:
-		var filter_set: Array[RDUniform] = [_image(0, step[0]), _image(1, guide[current]), _image(2, step[1]), _image(3, color), _image(4, _images[6]), _image(5, _images[9 + current])]
-		var push := PackedInt32Array([step[2], step[3], 0, 0]).to_byte_array()
-		var list := _rd.compute_list_begin()
-		_rd.compute_list_bind_compute_pipeline(list, _filter_pipeline)
-		_rd.compute_list_bind_uniform_set(list, UniformSetCacheRD.get_cache(_filter_shader, 0, frame_only), 0)
-		_rd.compute_list_bind_uniform_set(list, UniformSetCacheRD.get_cache(_filter_shader, 1, filter_set), 1)
-		_rd.compute_list_set_push_constant(list, push, push.size())
-		_rd.compute_list_dispatch(list, groups.x, groups.y, 1)
-		_rd.compute_list_end()
+	var cells := (size + Vector2i(_scale - 1, _scale - 1)) / _scale
+	var light: RID = _images["light" + now]
+	for pass_index in int(frame.get("filter_passes", 4)):
+		var target: RID = _images["filter" + str(pass_index % 2)]
+		var filter_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, target), _image(3, _images["moment" + now])]
+		_compute(_filter_pipeline, UniformSetCacheRD.get_cache(_filter_shader, 0, frame_only), UniformSetCacheRD.get_cache(_filter_shader, 1, filter_set), cells,
+			[1 << pass_index, 1 if pass_index == 0 else 0, 0, 0])
+		light = target
+	var composite_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, _images.surface), _image(3, color), _image(4, _images.primary), _image(5, _images["specular" + now])]
+	_compute(_composite_pipeline, UniformSetCacheRD.get_cache(_composite_shader, 0, frame_only), UniformSetCacheRD.get_cache(_composite_shader, 1, composite_set), size)
+
+func _compute(pipeline: RID, set0: RID, set1: RID, size: Vector2i, push := []) -> void:
+	var list := _rd.compute_list_begin()
+	_rd.compute_list_bind_compute_pipeline(list, pipeline)
+	_rd.compute_list_bind_uniform_set(list, set0, 0)
+	_rd.compute_list_bind_uniform_set(list, set1, 1)
+	if not push.is_empty():
+		var bytes := PackedInt32Array(push).to_byte_array()
+		_rd.compute_list_set_push_constant(list, bytes, bytes.size())
+	_rd.compute_list_dispatch(list, (size.x + 7) / 8, (size.y + 7) / 8, 1)
+	_rd.compute_list_end()
 
 static func _put4(data: PackedByteArray, at: int, v: Vector4) -> int:
 	data.encode_float(at, v.x)
@@ -927,19 +958,17 @@ static func _image(binding: int, texture: RID) -> RDUniform:
 func _free_all() -> void:
 	if _rd == null: return
 	_clear_scene()
-	var owned: Array[RID] = [_tlas, _sbt, _expand_pipeline, _skin_pipeline, _trace_pipeline, _filter_pipeline,
-		_expand_shader, _skin_shader, _trace_shader, _filter_shader,
+	var owned: Array[RID] = [_tlas, _sbt, _expand_pipeline, _skin_pipeline, _trace_pipeline, _filter_pipeline, _composite_pipeline,
+		_expand_shader, _skin_shader, _trace_shader, _filter_shader, _composite_shader,
 		_source, _source_uv, _indices, _corner_uv, _jobs, _corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sampler, _nearest]
-	owned.append_array(_images)
+	_free_images()
 	for rid in owned:
 		if rid.is_valid(): _rd.free_rid(rid)
-	_images.clear()
 	_tlas = RID()
 	_sbt = RID()
 	_tlas_capacity = 0
-	_size = Vector2i.ZERO
 	for rid_name: StringName in [&"_expand_shader", &"_expand_pipeline", &"_skin_shader", &"_skin_pipeline", &"_trace_shader", &"_trace_pipeline",
-			&"_filter_shader", &"_filter_pipeline", &"_source", &"_source_uv", &"_indices", &"_corners", &"_corner_uv", &"_jobs",
+			&"_filter_shader", &"_filter_pipeline", &"_composite_shader", &"_composite_pipeline", &"_source", &"_source_uv", &"_indices", &"_corners", &"_corner_uv", &"_jobs",
 			&"_slot_buffer", &"_frame_buffer", &"_light_buffer", &"_albedo", &"_sampler", &"_nearest"]:
 		set(rid_name, RID())
 	_mutex.lock()
