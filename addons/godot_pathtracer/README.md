@@ -12,6 +12,8 @@ relights the picture.
 | `pt_scene.gd` | Meshes, materials, textures and lights turned into what the GPU half takes |
 | `pt_contract.gd` | The changes the raster needs while tracing, and undoing them |
 | `pt_shaders.gd` | The GLSL, with hooks for a game's own look |
+| `pt_quality.gd` | Quality levels: low, medium, high, ultra |
+| `pt_overlay.gd` | A panel with each pass's time, for tuning |
 | `pt_ranges.gd` | A range allocator |
 
 Nothing registers a global class or an autoload: `preload` what you need.
@@ -25,10 +27,24 @@ Nothing registers a global class or an autoload: `preload` what you need.
     tracer.failed.connect(func(reason: String) -> void: print(reason))
     tracer.start(world, camera, environment, sun)   # stop() puts the raster light back
 
-It traces `MeshInstance3D`s with lit, opaque or cutout `StandardMaterial3D`s,
-omni and spot lights and one sun. Skinned meshes are skinned on the GPU. A node
-with the meta `pt_skip` keeps its raster light, as does anything that cannot be
-traced.
+It traces `MeshInstance3D`s with lit, opaque, cutout or glass
+`StandardMaterial3D`s, omni and spot lights and one sun. Skinned meshes are
+skinned on the GPU. A node with the meta `pt_skip` keeps its raster light, as
+does anything that cannot be traced.
+
+    tracer.quality = "medium"            # low, medium, high, ultra; "" leaves the values below alone
+    tracer.resolution_scale = 2          # light one pixel of each 2 x 2 a frame
+    tracer.glowing_lights = false        # emissive surfaces light by chance only (noisier, faster)
+    tracer.refresh_sky()                 # after changing the environment's sky
+    tracer.reset_history()               # after a cut to somewhere else
+
+| In the scene | Traced as |
+| --- | --- |
+| Emission | Glow; the first `glow_limit` surfaces also as lamps, with little noise |
+| Normal, roughness and metallic maps | The same, in what reflections show too |
+| A sky in the environment | What escaping rays and mirrors see |
+| The material meta `pt_glass` | Glass or water of that refractive index (1.5, 1.33); 0 is a flat pane. Its albedo colours what is behind it. Refraction switched on in a transparent material does the same |
+| An orthographic camera | Works as any other |
 
 ## A game with its own rules
 
@@ -40,21 +56,54 @@ The look is changed from outside, by the setup given to `Effect.new(setup)`:
 
 | Key | What it does |
 | --- | --- |
-| `hooks` | GLSL replacing any hook below |
+| `hooks` | GLSL replacing any hook of the ray program below |
+| `composite_hooks` | The same for the two hooks of the composite |
+| `deform` | GLSL with the hook that bends geometry |
 | `defines` | GLSL `#define`s overriding the tuning macros in `pt_shaders.gd` |
 | `user_vec4` | How many `vec4`s of the game's own arrive as `frame.user[]` |
+| `user_textures` | How many textures of its own arrive as `user_textures[]` |
+| `deform_vec4` | How many `vec4`s a surface the deform hook reads from `deforms[]` |
+| `open_flags` | Which surfaces (`SURFACE_*` bits) `pt_hook_open` may open |
+| `denoiser` | An object that smooths the picture in the addon's place |
+| `motion` | `false` to do without motion vectors |
 | `vertices`, `corners`, `objects`, `lights`, `layers`, `layer_size` | Budgets |
 | `nearest` | Nearest texels, for pixel art |
 
-A game defines a hook's macro and its function:
+A game defines a hook's macro, `PT_HOOK_` and its name, and its function:
 
-| Macro | Function | When |
+| Macro | Function | What it decides |
 | --- | --- | --- |
-| `PT_HOOK_OPEN` | `bool pt_hook_open(Slot look, vec3 p)` | A ray hit `p`: true lets it through |
-| `PT_HOOK_SURFACE` | `void pt_hook_surface(inout PtSurface s)` | Change a traced surface's finish before it is lit |
-| `PT_HOOK_INDIRECT` | `vec3 pt_hook_indirect(vec3 light)` | Change the bounce light |
-| `PT_HOOK_LIGHTING` | `vec3 pt_hook_lighting(PtSurface s, vec3 light)` | Change the lighting before smoothing |
-| `PT_HOOK_HAZE` | `vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state)` | Add light along the view ray |
+| `OPEN` | `bool pt_hook_open(Slot look, vec3 p)` | Whether a ray that hit `p` goes on through |
+| `SURFACE` | `void pt_hook_surface(inout PtSurface s)` | A visible surface's finish, before it is lit |
+| `SHADE` | `bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light)` | The whole light of a surface; true when it did |
+| `HIT` | `void pt_hook_hit(inout PtHit h)` | The colours of what a bounce or reflection lands on |
+| `SKY` | `vec3 pt_hook_sky(vec3 direction, bool mirrored)` | What a ray that escapes sees |
+| `COSINE` | `float pt_hook_cosine(float n_dot_l)` | How light falls off with its angle (toon shading) |
+| `SUN` | `vec3 pt_hook_sun(float n_dot_l, uint slot)` | The sun on an unshadowed surface |
+| `FALLOFF` | `float pt_hook_falloff(uint light, float d)` | A lamp's brightness at a distance |
+| `LAMPS` | `vec3 pt_hook_lamps(vec3 received, float level)` | Grading of the lamps' light |
+| `INDIRECT` | `vec3 pt_hook_indirect(vec3 light)` | Grading of the bounce light |
+| `LIGHTING` | `vec3 pt_hook_lighting(PtSurface s, PtLight light)` | How sun, lamps and bounces add up |
+| `SHINE` | `vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state)` | Light on top, whatever the albedo (rim light) |
+| `HAZE` | `vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state)` | Light scattered along the view ray |
+| `HISTORY` | `float pt_hook_history(PtSurface s, float history)` | How many frames of light a pixel may keep |
+| `FOG` (composite) | `vec3 pt_hook_fog(vec3 c, float distance)` | The fog in front of a pixel, traced or not |
+| `COMPOSITE` (composite) | `vec3 pt_hook_composite(PtPixel p)` | The final picture of a traced pixel |
+| `DEFORM` (deform) | `vec3 pt_hook_deform(vec3 p, vec2 uv, uint slot)` | Where a vertex is, in its mesh's own space |
+
+Their parameters are described where the structs stand in `pt_shaders.gd`.
+`lab/gallery.gd` in the addon's repository defines every one of them.
+
+### Tuning macros worth knowing
+
+| Macro | Default | |
+| --- | --- | --- |
+| `METAL_DIFFUSE` | 0.0 | Diffuse light a bare metal shows. A metal has none; 1.0 is how version 0.1 drew it |
+| `SPEC_ROLLOFF` | 0.0 | Above 0, highlights roll off instead of burning out. Version 0.1 had 1.5 |
+| `INDIRECT_CLAMP` | 1.5 | Brightest light one bounce path brings. Raising it keeps more light and more sparkles |
+| `MOVING_HISTORY` | 4.0 | Frames of light kept on something that moves |
+| `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
+| `PT_REQUIRE_TAG` | 0 | 1: only pixels whose shader follows the contract are traced |
 
 The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 
@@ -65,7 +114,11 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 - Ask for `dynamic` geometry only where it will be posed or skinned: its
   acceleration structure is rebuilt on every change, as Godot 4.7 cannot
   refit one.
-- The `PT ...` GPU timestamps give each pass's time.
+- Glowing lamps cost a shadow ray wherever they reach. A scene full of them
+  wants a low `glow_limit`.
+- In code every pixel runs, a trace call in each of several branches costs
+  more than one after them all: choose the ray first, then trace it once.
+- `pt_overlay.gd` shows each pass's time; so do the `PT ...` GPU timestamps.
 
 ## Godot 4.7 to 4.7.2
 

@@ -11,15 +11,19 @@ anywhere else a game keeps its ordinary lighting.
 
 ## Working on it
 
-Open the project to look at the lab (F7 switches tracing), or run its checks:
+Open the project to look at the lab (F7 switches tracing), or run every check:
 
-    godot --path . --fixed-fps 60 -- --check          pictures, geometry, animation, switching off
-    godot --path . --fixed-fps 60 -- --budget         a scene too big for its budget
-    godot --path . --fixed-fps 60 -- --fail=prepare   the fallback (also: resize, compile)
+    python tools/check.py --godot path/to/godot     (--all-gpus: on each graphics card)
 
-Each prints CHECK lines and exits 0 when all passed. When a change is meant to
-alter the picture, look at `lab/out`, then save new references with
-`--check --update`.
+They compare pictures with references, measure noise and speed, show each
+feature doing what it should (`lab/gallery.gd`), overflow the geometry budget
+and fail on purpose. When a change is meant to alter the picture, look at
+`lab/out`, then save new references with `--only pictures --update`.
+
+To time a change fairly on a busy graphics card, put one side of it behind a
+macro and let the lab time both by turns:
+
+    godot --path . --disable-vsync -- --ab=MY_MACRO
 
 Then put it in a game, and check the game before committing there:
 

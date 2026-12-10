@@ -28,7 +28,7 @@ extends CompositorEffect
 ##   ["material", id, record]                pt_scene.gd record()
 ##   ["pose", id, positions]                 new vertex positions (empty: only
 ##                                           run the deform hook again)
-##   ["glow", id, alias table, area]        it lights its surroundings, see
+##   ["glow", id, alias table, area, bounds] it lights its surroundings, see
 ##                                           frame.glows and pt_scene.gd glow_table
 ##   ["deform", id, bytes]                   its vec4s for the deform hook
 ##   ["skin", id, bones, weights, binds]     uint32 x4 and float32 x4 a vertex
