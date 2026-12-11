@@ -9,6 +9,7 @@ extends Node3D
 ##   godot --path . --fixed-fps 60 -- --fail=prepare   the fallback check (also resize, compile)
 ##   godot --path . --fixed-fps 60 -- --features       how well each feature does its job
 ##   godot --path . --fixed-fps 60 -- --budget         a scene too big for its budget
+##   godot --path . --fixed-fps 60 -- --guides         the guides a denoiser may ask for
 ##
 ## Prints CHECK lines; exit code 0 when all passed. Images go to lab/out.
 
@@ -34,6 +35,7 @@ var _update := false
 var _fail := ""
 var _budget := false
 var _features := false
+var _guides := false
 var _ab := ""
 ## Set while a check drives the moving things itself.
 var _driven := false
@@ -47,6 +49,7 @@ func _ready() -> void:
 		elif arg == "--budget": _budget = true
 		elif arg == "--no-queries": Effect.allow_ray_queries = false   # trace as before Godot 4.8
 		elif arg == "--features": _features = true
+		elif arg == "--guides": _guides = true
 		elif arg.begins_with("--ab="): _ab = arg.get_slice("=", 1)
 		elif arg.begins_with("--fail="): _fail = arg.get_slice("=", 1)
 	_build()
@@ -55,6 +58,7 @@ func _ready() -> void:
 	if _fail != "": _run_fallback()
 	elif _budget: _run_budget()
 	elif _features: _run_features()
+	elif _guides: _run_guides()
 	elif _ab != "": _run_ab()
 	elif _check: _run_checks()
 	else: _tracer.start(self, _camera, _environment, _sun)
@@ -62,7 +66,7 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	if _driven: return
 	# The checks need one picture: their scene moves for a second, then holds.
-	_time = minf(_time + delta, 1.0) if _check or _budget or _features or _ab != "" or _fail != "" else _time + delta
+	_time = minf(_time + delta, 1.0) if _check or _budget or _features or _guides or _ab != "" or _fail != "" else _time + delta
 	_box.position.x = -0.6 + 0.8 * sin(_time * 1.5)
 	_skeleton.set_bone_pose_rotation(1, Quaternion(Vector3.FORWARD, 0.8 * sin(_time * 1.2)))
 	_blob.set_blend_shape_value(0, 0.5 + 0.5 * sin(_time * 2.0))
@@ -170,6 +174,43 @@ func _error(a: Image, b: Image) -> float:
 	return sqrt(float(sum) / x.size())
 
 # How far pictures are from a converged one (MEASURE lines), in 255ths.
+func _run_guides() -> void:
+	await _frames(90)
+	var missing := _tracer.start(self, _camera, _environment, _sun, {"guides": true})
+	if missing != "" or not await _traced(SETTLE):
+		_result("available", missing == "", missing)
+		_finish()
+		return
+	var smoothed := await _shot("guides_smoothed")
+	# The light as traced, as a denoiser of its own (DLSS Ray Reconstruction) takes it.
+	_tracer.view_flags = 1
+	_tracer.filter_passes = 0
+	await _traced(4)
+	var raw := await _shot("guides_raw")
+	_result("the light reaches the picture as traced", _difference(smoothed, raw) > 0.5, "mean %.2f of 255" % _difference(smoothed, raw))
+	var effect: Effect = _tracer._effect
+	var material := {}
+	RenderingServer.call_on_render_thread(func() -> void:
+		var rid := effect.image("material")
+		if rid.is_valid():
+			var rd := RenderingServer.get_rendering_device()
+			var format := rd.texture_get_format(rid)
+			material.size = Vector2i(format.width, format.height)
+			material.data = rd.texture_get_data(rid, 0))
+	await _frames(2)
+	_result("the material image is made", material.has("data"))
+	if material.has("data"):
+		var image := Image.create_from_data(material.size.x, material.size.y, false, Image.FORMAT_RGBAH, material.data)
+		var floor_at := Vector2i(_camera.unproject_position(Vector3(0.5, 0.0, 1.5)) * Vector2(material.size) / get_viewport().get_visible_rect().size)
+		var wall_at := Vector2i(_camera.unproject_position(Vector3(-3.89, 1.0, 0.5)) * Vector2(material.size) / get_viewport().get_visible_rect().size)
+		var on_floor := image.get_pixelv(floor_at)
+		var on_wall := image.get_pixelv(wall_at)
+		_result("the glossy floor is told with its roughness and its reflection", absf(on_floor.r - 0.22) < 0.02 and on_floor.a > 0.0, str(on_floor))
+		_result("the matte wall is told rough, without a reflection", on_wall.r > 0.8 and on_wall.a == 0.0, str(on_wall))
+	_tracer.view_flags = 0
+	_tracer.filter_passes = 4
+	_finish()
+
 func _run_features() -> void:
 	await _frames(90)
 	_tracer.start(self, _camera, _environment, _sun, {"motion": not "--no-motion" in OS.get_cmdline_user_args()})

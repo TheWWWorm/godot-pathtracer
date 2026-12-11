@@ -13,6 +13,12 @@ extends CompositorEffect
 ##   denoiser                    an object whose denoise(effect, buffers, scene,
 ##                               size) -> bool runs on the render thread after
 ##                               the rays; true: it wrote the picture itself
+##   guides                      true: the rays also leave the image "material" (a texel
+##                               a pixel: roughness, metal, f0, how far the reflection
+##                               ray went; pt_hook_guides may change it), for a
+##                               denoiser that wants guides (DLSS Ray Reconstruction).
+##                               With view_flags 1 and filter_passes 0 a frame's
+##                               light then reaches the composite as traced
 ##   open_flags                  SURFACE_* bits of what pt_hook_open may open (default
 ##                               every surface, when the hooks define it). While the
 ##                               scene has none and no cutouts, shadows are faster
@@ -125,6 +131,7 @@ var _user_vec4 := 1
 var _user_textures := 0
 var _deform_vec4 := 0
 var _denoiser: Object
+var _guides := false   # setup "guides"
 var _open_flags := SURFACE_ALPHA | SURFACE_THIN
 var _open_hook := false
 var _all_open := false
@@ -257,6 +264,7 @@ func _init(setup := {}) -> void:
 	_user_textures = int(setup.get("user_textures", 0))
 	if String(setup.get("deform", "")) != "": _deform_vec4 = maxi(int(setup.get("deform_vec4", 0)), 1)
 	_denoiser = setup.get("denoiser")
+	_guides = bool(setup.get("guides", false))
 	_with_glows = bool(setup.get("glows", false))
 	_open_flags |= int(setup.get("open_flags", 0))
 	_open_hook = "PT_HOOK_OPEN" in String(setup.get("hooks", ""))
@@ -632,8 +640,12 @@ func _create(spirv: RDShaderSPIRV, stages: Array, label: String) -> RID:
 func _resize(size: Vector2i, scale: int) -> bool:
 	_free_images()
 	var format := RDTextureFormat.new()
-	format.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
-	for image_name: String in CELL_IMAGES + PIXEL_IMAGES:
+	format.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+	var names: Array[String] = []
+	names.append_array(CELL_IMAGES)
+	names.append_array(PIXEL_IMAGES)
+	if _guides: names.append("material")
+	for image_name: String in names:
 		var cells := (size + Vector2i(scale - 1, scale - 1)) / scale if image_name in CELL_IMAGES else size
 		format.format = RenderingDevice.DATA_FORMAT_R16_SFLOAT if image_name.begins_with("mark") else RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
 		format.width = cells.x
@@ -1267,6 +1279,7 @@ func _bindings(parity: int, key: Array, passes: int, textures: Array[RID]) -> Ar
 		_image(7, _images["sun" + was]), _image(8, _images["sun" + now]), _image(9, color),
 		_image(10, _images["specular" + was]), _image(11, _images["specular" + now]), _image(12, _images.surface),
 		_sampled(13, key[3], _nearest), _image(14, _images["mark" + was]), _image(15, _images["mark" + now])]
+	if _guides: trace_set.append(_image(16, _images.material))
 	var light: RID = _images["light" + now]
 	var smoothing: Array[RID] = []
 	for pass_index in passes:
@@ -1326,7 +1339,7 @@ func _compute(pipeline: RID, set0: RID, set1: RID, size: Vector2i, push := []) -
 	_rd.compute_list_end()
 
 ## For a denoiser of the game's: the images by name ("light", "guide", "sun",
-## "specular" of this frame; "primary", "surface").
+## "specular" of this frame; "primary", "surface", and with "guides" "material").
 func image(image_name: String) -> RID:
 	return _images.get(image_name, _images.get(image_name + str(_parity), RID()))
 

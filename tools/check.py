@@ -25,6 +25,7 @@ CHECKS = [
     ("quality", ["--features"]),
     ("features", ["res://lab/gallery.tscn", "--features"]),
     ("budget", ["--budget"]),
+    ("guides", ["--guides"]),
     ("fallback prepare", ["--fail=prepare"]),
     ("fallback resize", ["--fail=resize"]),
     ("fallback compile", ["--fail=compile"]),

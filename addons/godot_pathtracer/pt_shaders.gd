@@ -440,6 +440,14 @@ layout(set = 1, binding = 13) uniform sampler2D motion;
 // The lighting's brightness squared, averaged over its history: with the average it gives the noise left.
 layout(set = 1, binding = 14, r16f) uniform readonly image2D previous_mark;
 layout(set = 1, binding = 15, r16f) uniform writeonly image2D mark_out;   // which object (PT_SEPARATE_SURFACES)
+#if PT_GUIDES != 0
+// For a denoiser that wants guides (setup "guides"), a texel a pixel: roughness, metal, f0
+// and how far the reflection ray went (0: none was cast), as pt_hook_guides leaves them.
+layout(set = 1, binding = 16, rgba16f) uniform writeonly image2D material_out;
+#define PT_MATERIAL(at, value) imageStore(material_out, at, value)
+#else
+#define PT_MATERIAL(at, value)
+#endif
 
 #define BOUNCES int(frame.counts.w)
 #ifndef BOUNCE_REACH
@@ -606,6 +614,9 @@ float pt_first_bounce = -1.0;
 float pt_seen_sun = -1.0;
 float pt_seen_lamps = 0.0;
 
+// How far the last reflection or refraction ray (follow()) went, 0 before one is cast.
+float pt_reflect_distance = 0.0;
+
 // The light a surface receives, by where it came from.
 struct PtLight {
 	vec3 sun;
@@ -632,6 +643,7 @@ vec3 pt_hook_lighting(PtSurface s, PtLight light);
 vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state);
 vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state);
 float pt_hook_history(PtSurface s, float history);
+vec4 pt_hook_guides(PtSurface s, vec4 material);
 
 // The sky's picture, laid out as Godot's environment_bake_panorama does.
 vec3 sky_at(vec3 d, float lod) {
@@ -1197,6 +1209,7 @@ vec3 follow(vec3 o, vec3 d, uint slot, vec3 p, vec3 n, float roughness, float f0
 #if PT_GLASS == 0
 	// (the loop below, where all it can do is mirror)
 	Payload hit = closest(o, d, 60.0, RAY_SHADELESS | RAY_MATCH | RAY_GLOW, gl_RayFlagsNoneEXT, false);
+	pt_reflect_distance = hit.found != 0u ? hit.distance : 60.0;
 	vec3 sum = spheres ? light_spheres(o, d, hit.found != 0u ? hit.distance : 60.0) : vec3(0.0);
 	return sum + (hit.found != 0u ? hit_light(hit, o, d, 0.6, true, state) : pt_hook_sky(d, true));
 #else
@@ -1234,6 +1247,7 @@ vec3 follow(vec3 o, vec3 d, uint slot, vec3 p, vec3 n, float roughness, float f0
 		uint mask = RAY_SHADELESS | (stage == INSIDE ? RAY_MATCH | RAY_GLASS : (stage == LIT_BY ? RAY_ALL : RAY_MATCH | RAY_GLOW));
 		Payload hit = closest(o, d, stage == LIT_BY ? BOUNCE_REACH : 60.0, mask, gl_RayFlagsNoneEXT, false);
 		bool found = hit.found != 0u;
+		if (i == 0) pt_reflect_distance = found ? hit.distance : 60.0;
 		if (stage == INSIDE && found) {
 			weight *= pow(tint, vec3(hit.distance));
 			if ((slots[instance_slot(hit.instance)].geometry.z & SLOT_GLASS) != 0u) {
@@ -1291,6 +1305,7 @@ vec3 decode_normal(vec4 encoded) {
 void untraced(ivec2 pixel, ivec2 cell, bool lit, float distance_to_eye) {
 	imageStore(surface_out, pixel, vec4(distance_to_eye, 0.0, 0.0, 0.0));
 	imageStore(primary_out, pixel, vec4(0.0));
+	PT_MATERIAL(pixel, vec4(0.0));
 	if (!lit) return;
 	imageStore(spec_out, cell, vec4(0.0));
 	imageStore(light_out, cell, vec4(0.0));
@@ -1365,6 +1380,13 @@ vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state) { 
 // How many frames of light a pixel may keep, of those it has (0 starts again).
 #ifndef PT_HOOK_HISTORY
 float pt_hook_history(PtSurface s, float history) { return history; }
+#endif
+
+// What a denoiser that wants guides is told of a surface (setup "guides"): its roughness,
+// metal, f0 and how far its reflection ray went, as the tracer has them. A game whose
+// hooks shade otherwise tells its own.
+#ifndef PT_HOOK_GUIDES
+vec4 pt_hook_guides(PtSurface s, vec4 material) { return material; }
 #endif
 """
 
@@ -1460,6 +1482,7 @@ void main() {
 		else if (!fallback && (slots[instance_slot(primary.instance)].geometry.z & SLOT_PROXY) != 0u) code = vec3(0.2, 0.4, 1.0);
 		imageStore(primary_out, pixel, vec4(code, 1.0));
 		imageStore(surface_out, pixel, vec4(normal, distance_to_eye));
+		PT_MATERIAL(pixel, vec4(0.0));
 		if (lit) {
 			imageStore(light_out, cell, vec4(0.0));
 			imageStore(guide_out, cell, vec4(0.0));
@@ -1540,6 +1563,7 @@ void main() {
 	}
 	imageStore(primary_out, pixel, vec4(surface.emission, surface.tag));
 	imageStore(surface_out, pixel, vec4(normal, distance_to_eye));
+	if (PT_GUIDES != 0 && !lit) PT_MATERIAL(pixel, pt_hook_guides(surface, vec4(PT_MATTE != 0 ? 1.0 : surface.roughness, surface.metal, surface.f0, 0.0)));
 	if (!lit) return;
 	float roughness = PT_MATTE != 0 ? 0.0 : surface.roughness;
 	float f0 = surface.f0;
@@ -1720,6 +1744,7 @@ void main() {
 	vec3 spec_now = specular * mix(vec3(1.0), albedo_seen, metal) + reflected * frame.sky_top.w;
 	spec_now += pt_hook_shine(surface, origin, mask, state);
 	spec_now += haze;
+	if (PT_GUIDES != 0) PT_MATERIAL(pixel, pt_hook_guides(surface, vec4(PT_MATTE != 0 ? 1.0 : roughness, metal, f0, pt_reflect_distance)));
 
 	// One bad ray must not stay in the history for good.
 	if (any(isnan(lighting)) || any(isinf(lighting))) lighting = vec3(0.0);
@@ -2096,8 +2121,8 @@ static func sources(setup: Dictionary, queries := false) -> Dictionary:
 	var hooks := String(setup.get("hooks", ""))
 	var plain := not ("PT_HOOK_LIGHTING" in hooks or "PT_HOOK_SHADE" in hooks or "PT_HOOK_HIT" in hooks)
 	var many := int(setup.get("lights", 160)) > 16
-	var defines := "#define PT_MANY_LIGHTS %d\n#define PT_PLAIN_LIGHT %d\n#define PT_FEW_LAMPS %du\n#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_MOTION %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
-		int(many), int(plain), FEW_LAMPS, int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), int(bool(setup.get("motion", true))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
+	var defines := "#define PT_MANY_LIGHTS %d\n#define PT_PLAIN_LIGHT %d\n#define PT_FEW_LAMPS %du\n#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_MOTION %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n#define PT_GUIDES %d\n%s\n" % [
+		int(many), int(plain), FEW_LAMPS, int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), int(bool(setup.get("motion", true))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), int(bool(setup.get("guides", false))), setup.get("defines", "")]
 	var extension := "#extension GL_EXT_ray_query : require\nlayout(local_size_x = 8, local_size_y = 8) in;\n" if queries else "#extension GL_EXT_ray_tracing : require\n"
 	var ray_head := head + extension + ("#define PT_QUERIES %d\n" % int(queries)) + defines + FRAME + SCENE
 	var screen_head := head + defines + FRAME
