@@ -108,6 +108,50 @@ func geometry(key: String, arrays: Dictionary, look: Dictionary, dynamic := fals
 	if arrays.is_empty(): return -1
 	return _define(key, arrays, look, dynamic)
 
+## Copies of a mesh surface at `places` as one surface, traced at the identity.
+## Each traced object costs the processor time every frame: many small ones that
+## stay put (the grass of a MultiMesh, the walls of a room) are far cheaper so.
+## It holds the triangles once for each copy, so it is not for large meshes.
+func merged(key: String, mesh: Mesh, index: int, look: Dictionary, places: Array[Transform3D]) -> int:
+	if _ids.has(key): return _share(key)
+	var arrays := _arrays(mesh, index)
+	if arrays.is_empty() or places.is_empty(): return -1
+	return _define(key, merge(arrays, places), look, false)
+
+## read_arrays' result many times over, in one.
+static func merge(arrays: Dictionary, places: Array[Transform3D]) -> Dictionary:
+	var vertices: PackedVector3Array = (arrays.positions as PackedByteArray).to_vector3_array()
+	var vertex_uv: PackedVector2Array = (arrays.uv as PackedByteArray).to_vector2_array()
+	var corners := PackedVector3Array()
+	var corner_uv := PackedVector2Array()
+	for i in (arrays.index as PackedByteArray).to_int32_array():
+		corners.append(vertices[i])
+		corner_uv.append(vertex_uv[i])
+	# (a mirrored copy's triangles the other way round, as its faces are)
+	var turned := PackedVector3Array()
+	var turned_uv := PackedVector2Array()
+	var positions := PackedVector3Array()
+	var uv := PackedVector2Array()
+	var source: AABB = arrays.box
+	var box := places[0] * source
+	for place in places:
+		box = box.merge(place * source)
+		if place.basis.determinant() >= 0.0:
+			positions.append_array(place * corners)
+			uv.append_array(corner_uv)
+			continue
+		if turned.is_empty():
+			turned = corners.duplicate()
+			turned_uv = corner_uv.duplicate()
+			turned.reverse()
+			turned_uv.reverse()
+		positions.append_array(place * turned)
+		uv.append_array(turned_uv)
+	var result := {"positions": positions.to_byte_array(), "vertices": positions.size(), "index": PackedInt32Array(range(positions.size())).to_byte_array(),
+		"uv": uv.to_byte_array(), "box": box}
+	if arrays.has("colour"): result["colour"] = arrays.colour
+	return result
+
 func release(id: int) -> void:
 	if not _users.has(id): return
 	_users[id] -= 1

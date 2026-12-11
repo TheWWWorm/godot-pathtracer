@@ -141,6 +141,8 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 - Every traced object costs the processor about half a microsecond a frame in
   which anything moves, seen or not: a thousand of them, half a millisecond.
   Leave out what lies far outside the view with `frame.reach`.
+  Trace many small things that stay put, such as a chunk's grass, as one:
+  `pt_scene.gd` `merged()`.
 - Ask for `dynamic` geometry only where it will be posed or skinned: its
   acceleration structure is rebuilt on every change, as Godot 4.7 cannot
   refit one.
