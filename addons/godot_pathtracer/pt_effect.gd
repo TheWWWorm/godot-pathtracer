@@ -91,6 +91,10 @@ const UNTRIED := 0
 const READY := 1
 const FAILED := -1
 const RELEASED := -2
+## Which programs the driver has already compiled here (see _warm_up).
+const WARM_FILE := "user://path_tracing_compiled.txt"
+## Compile in the background the first time, rather than between two frames.
+var warm_up := true
 ## Fault injection ("prepare", "resize" or "compile") to check the fallback.
 static var test_failure := ""
 
@@ -422,10 +426,51 @@ func _compile_programs() -> void:
 		rays.set_stage_source(RenderingDevice.SHADER_STAGE_CLOSEST_HIT, _sources.closest_hit)
 		rays.set_stage_source(RenderingDevice.SHADER_STAGE_MISS, _sources.miss)
 		compiled["trace"] = device.shader_compile_spirv_from_source(rays)
+		if warm_up and test_failure.is_empty(): _warm_up(compiled)
 	compiled["done"] = true
 	_mutex.lock()
 	_spirv = compiled
 	_mutex.unlock()
+
+## The driver takes a second or two over the ray tracing program the first time
+## it sees it, and the picture stands still if that happens where the game is
+## drawn. Here, beside the game, a device of its own takes that time: the driver
+## keeps the result, and the game's device finds it. Once for each version of
+## the program, driver and engine (WARM_FILE).
+func _warm_up(compiled: Dictionary) -> void:
+	var device := RenderingServer.get_rendering_device()
+	if not device.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE): return
+	var key := (str(_sources) + device.get_device_pipeline_cache_uuid() + str(Engine.get_version_info().hash)).sha256_text()
+	var known := FileAccess.get_file_as_string(WARM_FILE).split("\n", false) if FileAccess.file_exists(WARM_FILE) else PackedStringArray()
+	if key in known: return
+	var compute: Array = [RenderingDevice.SHADER_STAGE_COMPUTE]
+	var rays: Array = [RenderingDevice.SHADER_STAGE_RAYGEN, RenderingDevice.SHADER_STAGE_CLOSEST_HIT, RenderingDevice.SHADER_STAGE_MISS]
+	for program: String in compiled:
+		for stage: int in (rays if program == "trace" else compute):
+			if not (compiled[program] as RDShaderSPIRV).get_stage_compile_error(stage).is_empty(): return
+	var own := RenderingServer.create_local_rendering_device()
+	if own == null: return
+	var made := own.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
+	if made:
+		for program: String in compiled:
+			var shader := own.shader_create_from_spirv(compiled[program])
+			var pipeline := RID()
+			if shader.is_valid(): pipeline = _rays_pipeline(own, shader) if program == "trace" else own.compute_pipeline_create(shader)
+			made = made and pipeline.is_valid()
+			if pipeline.is_valid(): own.free_rid(pipeline)
+			if shader.is_valid(): own.free_rid(shader)
+	own.free()
+	if not made: return
+	known.append(key)
+	var file := FileAccess.open(WARM_FILE, FileAccess.WRITE)
+	if file != null: file.store_string("\n".join(known.slice(-8)))
+
+static func _rays_pipeline(device: RenderingDevice, shader: RID) -> RID:
+	var program := RDPipelineShader.new()
+	program.shader = shader
+	var group := RDHitGroup.new()
+	group.closest_hit_shader = program
+	return device.raytracing_pipeline_create([program], [program], [group], 1)
 
 func _programs() -> Dictionary:
 	_mutex.lock()
@@ -470,11 +515,7 @@ func _prepare() -> bool:
 	_skin_pipeline = _rd.compute_pipeline_create(_skin_shader)
 	_filter_pipeline = _rd.compute_pipeline_create(_filter_shader)
 	_composite_pipeline = _rd.compute_pipeline_create(_composite_shader)
-	var program := RDPipelineShader.new()
-	program.shader = _trace_shader
-	var group := RDHitGroup.new()
-	group.closest_hit_shader = program
-	_trace_pipeline = _rd.raytracing_pipeline_create([program], [program], [group], 1)
+	_trace_pipeline = _rays_pipeline(_rd, _trace_shader)
 	if not _trace_pipeline.is_valid(): return false
 	_sbt = _rd.hit_sbt_create(_trace_pipeline, 1)
 	if not _sbt.is_valid(): return false

@@ -409,6 +409,9 @@ layout(set = 1, binding = 15, r16f) uniform writeonly image2D mark_out;   // whi
 #ifndef EFFECT_CHANGE
 #define EFFECT_CHANGE 0.15   // a relative change of the lights' level that cuts it
 #endif
+#ifndef EFFECT_JUMP_HISTORY
+#define EFFECT_JUMP_HISTORY 1.0   // what a change twice that leaves of it; 0: the new light at once, with its noise
+#endif
 #ifndef EFFECT_CHANGE_HISTORY
 #define EFFECT_CHANGE_HISTORY 3.0
 #endif
@@ -1564,7 +1567,7 @@ void main() {
 	// A light moved on, flashed or went out (a muzzle flash, the flashlight).
 	float effect_before = sun_sum.b;
 	float effect_change = abs(effect_now - effect_before) / max(max(effect_now, effect_before), EFFECT_FLOOR);
-	if (history > 0.0 && effect_change > EFFECT_CHANGE) history = min(history, effect_change > 2.0 * EFFECT_CHANGE ? 1.0 : EFFECT_CHANGE_HISTORY);
+	if (history > 0.0 && effect_change > EFFECT_CHANGE) history = min(history, effect_change > 2.0 * EFFECT_CHANGE ? EFFECT_JUMP_HISTORY : EFFECT_CHANGE_HISTORY);
 	float moment = sun_sum.a;   // of the light's brightness, squared: for the smoothing
 	vec4 sun_kept = vec4(0.0, 0.0, effect_now, 0.0);
 	if (sun_now >= 0.0) {

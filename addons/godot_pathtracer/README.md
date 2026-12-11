@@ -141,6 +141,10 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
 - Ask for `dynamic` geometry only where it will be posed or skinned: its
   acceleration structure is rebuilt on every change, as Godot 4.7 cannot
   refit one.
+- The first start after an install or update compiles for a second or two, in the
+  background: the game runs on and tracing comes in when it is ready. Call
+  `prepare_soon()` (Effect) or make the tracer early to hide it behind a menu.
+  `user://path_tracing_compiled.txt` remembers what is compiled.
 - Following motion makes Godot compile its motion vector shaders the first time,
   a freeze of a second or so: switch tracing on behind a loading screen, or set
   `motion` to `false`.
