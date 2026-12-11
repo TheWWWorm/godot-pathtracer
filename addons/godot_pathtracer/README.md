@@ -112,6 +112,7 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `INDIRECT_CLAMP` | 1.5 | Brightest light one bounce path brings. Raising it keeps more light and more sparkles |
 | `RAY_OFFSET(d)` | 0.02 + 0.001 d | How far above a surface `d` metres away its rays begin, against surfaces that shadow themselves |
 | `MOVING_HISTORY` | 4.0 | Frames of light kept on something that moves |
+| `STIR_HISTORY` | 3.0 | Frames of light kept where something that moves throws its shadow: more is smoother and trails longer. Godot 4.8 on; before, only the sun's shadows keep up |
 | `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
 | `PT_KEPT_LIGHT` | 1, or 0 with hooks `LIGHTING`, `SHADE` or `HIT` | 1: where a bounce or a reflection lands on something the last frame showed, it takes the light gathered there, for fewer rays. That light is what those hooks made of it, so try it where they add little of their own |
 | `PT_SEPARATE_SURFACES` | 0 | 1: light is never smoothed from one object to another, for flat cards that face alike |

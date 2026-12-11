@@ -178,6 +178,7 @@ func _run_features() -> void:
 		return
 	await _measure_still()
 	await _measure_motion()
+	await _measure_shadow()
 	_finish()
 
 ## The picture with the noise gone: the mean of several of many samples. (One
@@ -237,6 +238,29 @@ func _measure_motion() -> void:
 			_difference_in(goal, moving, _area_of(_box)), _difference_in(goal, moving, _area_of(_skeleton.get_child(0))), _difference(goal, moving)])
 	_box.position = from
 	_box.rotation = Vector3.ZERO
+	_driven = false
+
+## A box sliding past the lamp, with the sun out: its shadow on the floor must not stay behind.
+func _measure_shadow() -> void:
+	_driven = true
+	_sun.visible = false
+	var from := _box.position
+	var floor_seen := Rect2i(Vector2i(_camera.unproject_position(Vector3(-0.4, 0.0, 0.1))), Vector2i.ZERO)
+	for corner: Vector3 in [Vector3(1.9, 0, 0.1), Vector3(-0.4, 0, 1.5), Vector3(1.9, 0, 1.5)]:
+		floor_seen = floor_seen.expand(Vector2i(_camera.unproject_position(corner)))
+	for i in 61:
+		_box.position = Vector3(-0.6, 0.3, 1.4 - 0.03 * (60 - i) if i < 30 else 0.5 + 0.03 * (i - 30))
+		_box.rotation.y = 0.0
+		await get_tree().process_frame
+	var pictures: Array[Image] = []
+	for wait: int in [0, 5, 10]:
+		await _frames(wait)
+		pictures.append(await _shot("shadow%d" % wait))
+	var goal := await _converged("goal_shadow")
+	var off := pictures.map(func(picture: Image) -> float: return _difference_in(goal, picture, floor_seen))
+	print("MEASURE shadow of a box at 1.8 m/s by a lamp: %.2f as it stops, %.2f after 6 frames, %.2f after 17" % off)
+	_box.position = from
+	_sun.visible = true
 	_driven = false
 
 ## Where an object is on screen.

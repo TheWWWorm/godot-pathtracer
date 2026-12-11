@@ -54,6 +54,8 @@ const SHADERS := preload("pt_shaders.gd")
 const Ranges := preload("pt_ranges.gd")
 
 const SLOT_BYTES := 80
+const STIRS := 1 << 20   # pt_shaders.gd SLOT_STIRS (where the record, until it is sent, has SURFACE_PRIMARY_CULL_BACK)
+const STIR_FOR := 20     # frames it stays
 const LIGHT_FLOATS := 16
 const MAX_GROUPS := 65535
 const CELL_IMAGES: Array[String] = ["light0", "light1", "guide0", "guide1", "filter0", "filter1", "sun0", "sun1", "specular0", "specular1", "mark0", "mark1"]
@@ -218,6 +220,8 @@ var _next_slot := 0
 # Sets in submission order: what needs its corners and BLAS built, and its skin run.
 var _dirty := {}
 var _skin_dirty := {}
+var _stirring := {}   # ids of what moved or bent lately -> until which count of _stir_clock
+var _stir_clock := 0
 var _statics := []
 var _static_version := -1
 # The held instances as described to the TLAS: key -> [key, version, descriptions, ids].
@@ -682,6 +686,7 @@ func _render_callback(_type: int, render_data: RenderData) -> void:
 	_expand()
 	_rd.capture_timestamp("PT expanded")
 	if not _build_scene(instances, frame): return
+	if not _stirring.is_empty(): _settle()
 	_rd.capture_timestamp("PT scene built")
 	_trace(buffers, scene, frame, size, moves)
 	_rd.capture_timestamp("PT end")
@@ -747,6 +752,7 @@ func _clear_scene(full := true) -> void:
 	_free_indices.clear()
 	_dirty.clear()
 	_skin_dirty.clear()
+	_stirring.clear()
 	_skipped.clear()
 	_capacity_skips.clear()
 	_capacity_released = false
@@ -843,8 +849,29 @@ func _update_material(id: int, record: PackedByteArray) -> void:
 	record = record.duplicate()
 	if record.size() < SLOT_BYTES: record.append_array(PackedInt32Array([-1, -1, 0, 0]).to_byte_array())
 	record.encode_u32(0, slot.corner)
-	record.encode_u32(8, flags & ~SURFACE_PRIMARY_CULL_BACK)
+	slot.flags = flags & ~SURFACE_PRIMARY_CULL_BACK
+	record.encode_u32(8, slot.flags | (STIRS if _stirring.has(id) else 0))
 	_rd.buffer_update(_slot_buffer, slot.index * SLOT_BYTES, SLOT_BYTES, record)
+
+## Something moved or bent: the light under its shadow keeps up with it (pt_shaders.gd STIR_HISTORY).
+func _stir(id: int) -> void:
+	if not _ray_queries: return
+	var known := _stirring.has(id)
+	_stirring[id] = _stir_clock + STIR_FOR
+	if not known: _mark_stirring(id, true)
+
+func _mark_stirring(id: int, on: bool) -> void:
+	var slot: Dictionary = _slots.get(id, {})
+	if slot.is_empty() or not slot.has("flags"): return
+	_rd.buffer_update(_slot_buffer, slot.index * SLOT_BYTES + 8, 4, PackedInt32Array([int(slot.flags) | (STIRS if on else 0)]).to_byte_array())
+
+## Once a frame: what has come to rest.
+func _settle() -> void:
+	_stir_clock += 1
+	for id: int in _stirring.keys():
+		if _stirring[id] > _stir_clock: continue
+		_stirring.erase(id)
+		_mark_stirring(id, false)
 
 func _pose(id: int, positions: PackedByteArray) -> void:
 	var slot: Dictionary = _slots.get(id, {})
@@ -852,6 +879,7 @@ func _pose(id: int, positions: PackedByteArray) -> void:
 	if not positions.is_empty():
 		if positions.size() != slot.vertices * 12: return
 		_rd.buffer_update(_source, slot.vertex * 12, positions.size(), positions)
+	_stir(id)
 	_dirty[id] = true
 
 func _glow(op: Array) -> void:
@@ -913,6 +941,7 @@ func _bones(id: int, matrices: PackedByteArray) -> void:
 	var slot: Dictionary = _slots.get(id, {})
 	if slot.is_empty() or slot.skin.is_empty() or matrices.size() != slot.skin.binds * 48: return
 	_rd.buffer_update(slot.skin.buffers[3], 0, matrices.size(), matrices)
+	_stir(id)
 	_skin_dirty[id] = true
 	_dirty[id] = true
 
@@ -936,6 +965,7 @@ func _free_slot(id: int) -> bool:
 	_slots.erase(id)
 	_dirty.erase(id)
 	_skin_dirty.erase(id)
+	_stirring.erase(id)
 	return true
 
 func _run_skins() -> void:
@@ -1058,6 +1088,7 @@ func _moving_list(entries: Array, reach: AABB, fresh: bool) -> Array[RDAccelerat
 		if i == _dynamic_pool.size():
 			_dynamic_pool.append(RDAccelerationStructureInstance.new())
 			_moving_kept.append(0)
+		if i < _last_instances.size() and entry[0] == _last_instances[i][0] and entry[1] != _last_instances[i][1]: _stir(entry[0])
 		var slot: Dictionary = _slots.get(entry[0], {})
 		var shown: bool = not slot.is_empty() and slot.posed \
 			and (not bounded or not slot.box.has_surface() or reach.intersects(entry[1] * slot.box))

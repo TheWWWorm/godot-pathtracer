@@ -111,6 +111,7 @@ const uint SLOT_LIGHT_EMITTER = 1024u;
 const uint SLOT_USER_A = 256u;
 const uint SLOT_USER_B = 512u;
 const uint SLOT_USER_C = 2048u;
+const uint SLOT_STIRS = 1048576u;         // it moved or bent lately (pt_effect.gd sets it)
 // Bits 12-19: specular reflectance F0 (0..1); bits 21-23: metallic; bits 24-31: roughness.
 
 // Instance masks: geometry the raster also draws, stand-in shapes (proxies), then the viewer's own
@@ -425,6 +426,7 @@ layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D primary_out; // 
 layout(set = 1, binding = 12, rgba16f) uniform writeonly image2D surface_out; // as guide_out (where w is 0, x = distance)
 // The sun's visibility over recent frames (r), how many (g), the lights'
 // unshadowed level (b). Where it changes, the lighting history is cut short.
+// (g also holds how long the shadow of something that moves still counts, times 16.)
 layout(set = 1, binding = 7, rgba16f) uniform readonly image2D previous_sun;
 layout(set = 1, binding = 8, rgba16f) uniform writeonly image2D sun_out;
 // The raster colour: albedo + emission while tracing (the specular share below).
@@ -541,6 +543,15 @@ layout(set = 1, binding = 15, r16f) uniform writeonly image2D mark_out;   // whi
 #endif
 #ifndef MOVING_HISTORY
 #define MOVING_HISTORY 4.0   // longest history of the light on something moving
+#endif
+#ifndef STIR_HISTORY
+#define STIR_HISTORY 3.0   // longest history of the light where something that moves throws a shadow ...
+#endif
+#ifndef STIR_FRAMES
+#define STIR_FRAMES 8.0    // ... or did this many frames ago
+#endif
+#ifndef PT_STIRS
+#define PT_STIRS PT_QUERIES   // 0: such shadows trail behind
 #endif
 #ifndef STREAK_HISTORY
 #define STREAK_HISTORY 24.0
@@ -821,6 +832,9 @@ Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint
 #endif
 }
 
+// Whether something that moves shadows what the camera sees (rays from there: pt_at_first).
+bool pt_stirred = false, pt_at_first = false;
+
 bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	// Where nothing in the scene is cut away, the first touch is the answer.
 	bool solid = PT_SOLID_SHADOWS != 0 || (frame.info.w & 32u) == 0u;
@@ -828,7 +842,10 @@ bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	payload.shadow_ray = true;
 #if PT_QUERIES
 	pass_through(solid ? gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT : gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, direction, max_distance);
-	return payload.found != 0u;
+	if (payload.found == 0u) return false;
+	if (PT_STIRS != 0 && pt_at_first && (slots[instance_slot(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)))].geometry.z & SLOT_STIRS) != 0u)
+		pt_stirred = true;
+	return true;
 #else
 	float start = 0.0;
 	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
@@ -1562,6 +1579,7 @@ void main() {
 	state = 0u;
 	vec3 sun = frame.sun_direction.xyz;
 	vec3 painted;
+	pt_at_first = true;
 	if (!seen_through && pt_hook_shade(surface, origin, mask, state, painted)) {
 		lighting = painted;
 		sun_now = pt_seen_sun;
@@ -1598,6 +1616,7 @@ void main() {
 			specular += sample_specular;
 			effect_now = level;
 		}
+		pt_at_first = false;
 
 		// Glossy surfaces: one GGX reflection ray (visible normals), weighted by Fresnel and masking.
 		bool follows = seen_through;
@@ -1696,7 +1715,9 @@ void main() {
 		if (indirect_peak > INDIRECT_CLAMP) indirect *= INDIRECT_CLAMP / indirect_peak;
 		gathered.indirect += pt_hook_indirect(indirect);
 	} while (false);
+	pt_at_first = true;
 	if (!seen_through) lighting += pt_hook_lighting(surface, gathered);
+	pt_at_first = false;
 	// A metal too rough for a reflection ray mirrors about what falls on it: that light, in its colour.
 	if (reflects) lighting *= mix(1.0, METAL_DIFFUSE, metal);
 	// Specular does not take the albedo: it has its own image, added after the relight.
@@ -1726,6 +1747,7 @@ void main() {
 	float own_mark = fallback ? 0.0 : float((surface.slot * 37u + surface.instance_byte * 101u) % 1021u + 1u);
 	vec3 previous = vec3(0.0);
 	vec4 sun_sum = vec4(0.0);
+	float stirred = 0.0;   // frames that the shadow of something that moves still counts
 	vec4 spec_sum = vec4(0.0);
 	if (clip.w > 0.0 && (frame.info.w & 1u) == 0u) {
 		vec2 at = before * vec2(size) / float(scale) - 0.5;
@@ -1747,7 +1769,14 @@ void main() {
 #endif
 			if (abs(guide.w - expected) > 0.03 * expected + 0.05 || dot(guide.xyz, normal) < 0.85) continue;
 			sum += imageLoad(previous_light, q) * w;
-			sun_sum += imageLoad(previous_sun, q) * w;
+			vec4 kept = imageLoad(previous_sun, q);
+			if (PT_STIRS != 0) {
+				// (kept above the sun's frames, see below)
+				float frames_left = floor(kept.g / 16.0);
+				kept.g -= frames_left * 16.0;
+				stirred = max(stirred, frames_left);
+			}
+			sun_sum += kept * w;
 			if (SHINES != 0) spec_sum += imageLoad(previous_spec, q) * w;
 			total += w;
 		}
@@ -1769,6 +1798,9 @@ void main() {
 	float effect_before = sun_sum.b;
 	float effect_change = abs(effect_now - effect_before) / max(max(effect_now, effect_before), EFFECT_FLOOR);
 	if (history > 0.0 && effect_change > EFFECT_CHANGE) history = min(history, effect_change > 2.0 * EFFECT_CHANGE ? EFFECT_JUMP_HISTORY : EFFECT_CHANGE_HISTORY);
+	// Something that moves shadows this, or did: not only the sun's rays tell, and a lamp's own light stays the same.
+	stirred = pt_stirred ? STIR_FRAMES : max(stirred - 1.0, 0.0);
+	if (PT_STIRS != 0 && stirred > 0.0) history = min(history, STIR_HISTORY - 1.0);
 	float moment = sun_sum.a;   // of the light's brightness, squared: for the smoothing
 	vec4 sun_kept = vec4(0.0, 0.0, effect_now, 0.0);
 	if (sun_now >= 0.0) {
@@ -1791,6 +1823,7 @@ void main() {
 	float bright = dot(lighting, vec3(0.299, 0.587, 0.114));
 	// (kept within what the image holds: an infinity would stay for good)
 	sun_kept.a = half_floats(vec3(mix(moment, min(bright * bright, 6e4), 1.0 / history))).x;
+	if (PT_STIRS != 0) sun_kept.g += stirred * 16.0;
 	imageStore(sun_out, cell, sun_kept);
 	if (PT_SEPARATE_SURFACES != 0) imageStore(mark_out, cell, vec4(own_mark));
 	imageStore(guide_out, cell, vec4(normal, distance_to_eye));
