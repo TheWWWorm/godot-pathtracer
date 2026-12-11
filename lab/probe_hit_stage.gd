@@ -3,7 +3,7 @@ extends SceneTree
 ##
 ## Godot 4.7 to 4.7.2 declares ray-stage descriptors with the wrong Vulkan stage
 ## mask (rendering_shader_container.cpp ORs stage numbers instead of stage bits;
-## fixed on the 4.7 branch after 4.7.2). What a shader then reads is undefined,
+## fixed in 4.8, and on the 4.7 branch after 4.7.2). What a shader then reads is undefined,
 ## so it can differ between drivers. This prints what really happens here.
 ##
 ##   godot --path . --script lab/probe_hit_stage.gd

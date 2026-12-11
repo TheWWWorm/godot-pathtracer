@@ -80,7 +80,7 @@ A game defines a hook's macro, `PT_HOOK_` and its name, and its function:
 
 | Macro | Function | What it decides |
 | --- | --- | --- |
-| `OPEN` | `bool pt_hook_open(Slot look, vec3 p)` | Whether a ray that hit `p` goes on through, asked before its cutout is tested |
+| `OPEN` | `bool pt_hook_open(Slot look, vec3 p)` | Whether a ray that hit `p` goes on through, asked before its cutout is tested. From Godot 4.8 on it is asked in no set order, and of what lies beyond where the ray ends as well |
 | `SURFACE` | `void pt_hook_surface(inout PtSurface s)` | A visible surface's finish, before it is lit |
 | `SHADE` | `bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light)` | The whole light of a surface; true when it did. It may set `pt_seen_sun` and `pt_seen_lamps`, so that old light goes when a shadow or lamp passes |
 | `HIT` | `void pt_hook_hit(inout PtHit h)` | The colours of what a bounce or reflection lands on |
@@ -100,6 +100,7 @@ A game defines a hook's macro, `PT_HOOK_` and its name, and its function:
 | `DEFORM` (deform) | `vec3 pt_hook_deform(vec3 p, vec2 uv, uint slot)` | Where a vertex is, in its mesh's own space |
 
 Their parameters are described where the structs stand in `pt_shaders.gd`.
+`PT_PIXEL` is the pixel at hand.
 `lab/gallery.gd` in the addon's repository defines every one of them.
 
 ### Tuning macros worth knowing
@@ -167,12 +168,16 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
   `pt_hook_surface`.
 - `pt_overlay.gd` shows each pass's time; so do the `PT ...` GPU timestamps.
 
-## Godot 4.7 to 4.7.2
+## Godot 4.7 and 4.8
 
-In these versions the hit, any-hit and miss stages read every buffer and
-texture as zero. The ray generation stage therefore does all the shading, and
-must keep doing it until the addon stops supporting them. Godot's 4.7 branch
-has the fix; `lab/probe_hit_stage.gd` in the addon's repository tests for it.
+On Godot 4.8 the addon traces with ray queries, from a compute shader: the same
+picture in two fifths less tracing time (RTX 3090). On 4.7 it runs as a ray
+tracing program, slower. It finds out by itself which it can do.
+
+From 4.7 to 4.7.2 the hit, any-hit and miss stages read every buffer and
+texture as zero, so there the ray generation stage does all the shading, and
+must keep doing it until the addon stops supporting them
+(`lab/probe_hit_stage.gd` in the addon's repository tests for it).
 
 ## Changing it
 

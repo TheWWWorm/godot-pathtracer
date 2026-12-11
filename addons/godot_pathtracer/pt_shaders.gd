@@ -404,9 +404,12 @@ void main() {
 
 ## The tracing program's functions: sampling, materials, lights, hits.
 const LIBRARY := """
+// The pixel at hand.
 #if PT_QUERIES
+#define PT_PIXEL ivec2(gl_GlobalInvocationID.xy)
 rayQueryEXT query;
 #else
+#define PT_PIXEL ivec2(gl_LaunchIDEXT.xy)
 layout(location = 0) rayPayloadEXT Report report;
 #endif
 Payload payload;   // the last ray's hit
@@ -751,18 +754,34 @@ bool opened(vec3 origin, vec3 direction) {
 		|| (PT_SOFT_CARDS != 0 && soft_open(look, direction));
 }
 
-// Traces one ray, and takes its report over into `payload`.
+#if PT_QUERIES
+// Takes over into `payload` what the query is at: false what it passes, true where it ended.
+#define TAKE(ended) \
+	payload.distance = rayQueryGetIntersectionTEXT(query, ended); \
+	payload.instance = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, ended)); \
+	payload.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, ended)); \
+	payload.bary = rayQueryGetIntersectionBarycentricsEXT(query, ended); \
+	if (ended || PT_WORLD_UV != 0) pack_basis(rayQueryGetIntersectionObjectToWorldEXT(query, ended), payload.basis);
+
+// Traces one ray past what is cut away (pt_effect.gd makes only that other than opaque).
+void pass_through(uint flags, uint mask, vec3 origin, vec3 direction, float max_distance) {
+	rayQueryInitializeEXT(query, scene, flags, mask, origin, 0.0, direction, max_distance);
+	while (rayQueryProceedEXT(query)) {
+		TAKE(false)
+		if (!opened(origin, direction)) rayQueryConfirmIntersectionEXT(query);
+	}
+	payload.found = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 0u : 1u;
+}
+#endif
+
+// Traces one ray to the first surface, cut away there or not, and takes its report over into `payload`.
 void shoot(uint flags, uint mask, vec3 origin, float start, vec3 direction, float max_distance) {
 #if PT_QUERIES
-	rayQueryInitializeEXT(query, scene, flags, mask, origin, start, direction, max_distance);
-	while (rayQueryProceedEXT(query)) {}   // (once round: every surface is opaque to it)
+	rayQueryInitializeEXT(query, scene, flags | gl_RayFlagsOpaqueEXT, mask, origin, start, direction, max_distance);
+	while (rayQueryProceedEXT(query)) {}
 	payload.found = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 0u : 1u;
 	if (payload.found == 0u) return;
-	payload.distance = rayQueryGetIntersectionTEXT(query, true);
-	payload.instance = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true));
-	payload.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
-	payload.bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
-	pack_basis(rayQueryGetIntersectionObjectToWorldEXT(query, true), payload.basis);
+	TAKE(true)
 #else
 	report.distance = 1.0;   // (a hit, where the flags leave the hit stage out)
 	traceRayEXT(scene, flags, mask, 0, 0, 0, origin, start, direction, max_distance, 0);
@@ -777,6 +796,14 @@ void shoot(uint flags, uint mask, vec3 origin, float start, vec3 direction, floa
 
 Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint flags, bool shadow_ray) {
 	payload.shadow_ray = shadow_ray;
+#if PT_QUERIES
+	pass_through(flags, mask, origin, direction, max_distance);
+	if (payload.found == 0u) return payload;
+	TAKE(true)
+	resolve_coverage(payload, origin, direction);
+	resolve_hit(payload, direction);
+	return payload;
+#else
 	// Coverage is tested here: advance past each cut-away hit.
 	float start = 0.0;
 	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
@@ -791,6 +818,7 @@ Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint
 	}
 	payload.found = 0u;
 	return payload;
+#endif
 }
 
 bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
@@ -798,6 +826,10 @@ bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	bool solid = PT_SOLID_SHADOWS != 0 || (frame.info.w & 32u) == 0u;
 	uint flags = solid ? gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT : gl_RayFlagsNoneEXT;
 	payload.shadow_ray = true;
+#if PT_QUERIES
+	pass_through(solid ? gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT : gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, direction, max_distance);
+	return payload.found != 0u;
+#else
 	float start = 0.0;
 	for (int i = 0; i < CUTOUT_STEPS && start < max_distance; i++) {
 		shoot(flags, mask, origin, start, direction, max_distance);
@@ -806,6 +838,7 @@ bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 		start = payload.distance + 0.0001;
 	}
 	return false;
+#endif
 }
 
 // Random numbers that fill their range evenly over the frames (Roberts' R2
@@ -1333,13 +1366,9 @@ const RAYGEN := """
 #define SHINES 1
 #endif
 void main() {
+	ivec2 pixel = PT_PIXEL;
 	ivec2 size = ivec2(frame.info.yz);
-#if PT_QUERIES
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(pixel, size))) return;
-#else
-	ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
-#endif
+	if (any(greaterThanEqual(pixel, size))) return;   // (a compute shader's groups stick out over the edges)
 	int scale = pt_scale();
 	ivec2 cell = pixel / scale;
 	// The cell's pixel lit this frame: steps of 3, 5 or 7 visit all 4, 9 or 16.
@@ -2046,5 +2075,5 @@ static func sources(setup: Dictionary, queries := false) -> Dictionary:
 	return {"expand": head + defines + FRAME.replace("set = 0, binding = 0", "set = 1, binding = 0") + EXPAND.replace("//DEFORM", String(setup.get("deform", ""))),
 		"skin": SKIN, "lamps": LAMP_CELLS, "filter": screen_head + FILTER,
 		"composite": screen_head + COMPOSITE + String(setup.get("composite_hooks", "")) + "\n" + DEFAULT_COMPOSITE_HOOKS,
-		"trace": ray_head + LIBRARY + hooks + "\n" + DEFAULT_HOOKS + RAYGEN,
+		"raygen": ray_head + LIBRARY + hooks + "\n" + DEFAULT_HOOKS + RAYGEN,
 		"closest_hit": ray_head + CLOSEST_HIT, "miss": ray_head + MISS}

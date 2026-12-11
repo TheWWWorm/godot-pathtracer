@@ -6,7 +6,7 @@ config_version=5
 config/name="Godot Pathtracer Lab"
 config/description="Test scenes and checks for the path tracing addon in addons/godot_pathtracer."
 run/main_scene="res://lab/lab.tscn"
-config/features=PackedStringArray("4.7", "Forward Plus")
+config/features=PackedStringArray("4.8", "Forward Plus")
 
 [display]
 

@@ -124,6 +124,7 @@ var _user_textures := 0
 var _deform_vec4 := 0
 var _denoiser: Object
 var _open_flags := SURFACE_ALPHA | SURFACE_THIN
+var _open_hook := false
 var _all_open := false
 var _with_glows := false
 var _frame_bytes := 0
@@ -254,7 +255,8 @@ func _init(setup := {}) -> void:
 	_denoiser = setup.get("denoiser")
 	_with_glows = bool(setup.get("glows", false))
 	_open_flags |= int(setup.get("open_flags", 0))
-	_all_open = not setup.has("open_flags") and "PT_HOOK_OPEN" in String(setup.get("hooks", ""))
+	_open_hook = "PT_HOOK_OPEN" in String(setup.get("hooks", ""))
+	_all_open = not setup.has("open_flags") and _open_hook
 	_frame_bytes = SHADERS.FRAME_BYTES + _user_vec4 * 16
 	var device := RenderingServer.get_rendering_device()
 	_ray_queries = allow_ray_queries and device != null and device.has_feature(RenderingDevice.SUPPORTS_RAY_QUERY)
@@ -441,7 +443,7 @@ func _compile_programs() -> void:
 			compiled[program] = device.shader_compile_spirv_from_source(source)
 		var rays := RDShaderSource.new()
 		rays.language = RenderingDevice.SHADER_LANGUAGE_GLSL
-		var trace: String = _sources.trace
+		var trace: String = _sources.raygen
 		if test_failure == "compile": trace = trace.replace("void main() {", "void main() { this_does_not_compile;")
 		if _ray_queries:
 			rays.source_compute = trace
@@ -787,13 +789,15 @@ func _define(op: Array) -> void:
 		jobs[g * 4 + 3] = mini(64, corners - g * 64) | slot_index << 7
 	var slot := {"index": slot_index, "vertex": vertex, "vertices": vertices, "corner": corner, "corners": corners,
 		"jobs": jobs, "rest": positions if dynamic else PackedByteArray(), "skin": {}, "blas": RID(),
-		"facing": DOUBLE_SIDED, "posed": false, "box": op[7] if op.size() > 7 else AABB()}
+		"facing": DOUBLE_SIDED, "cut": false, "posed": false, "box": op[7] if op.size() > 7 else AABB()}
 	_slots[id] = slot
 	_rd.buffer_update(_source, vertex * 12, mini(positions.size(), vertices * 12), positions)
 	_rd.buffer_update(_source_uv, vertex * 8, mini(uv_bytes.size(), vertices * 8), uv_bytes)
 	_rd.buffer_update(_indices, corner * 4, index_bytes.size(), index_bytes)
 	var geometry := RDAccelerationStructureGeometry.new()
 	geometry.flags = RenderingDevice.ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT
+	# (the hook may count what a ray passes)
+	if _open_hook: geometry.flags |= RenderingDevice.ACCELERATION_STRUCTURE_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT
 	geometry.vertex_buffer = _corners
 	geometry.vertex_offset = corner * 12
 	geometry.vertex_stride = 12
@@ -830,10 +834,12 @@ func _update_material(id: int, record: PackedByteArray) -> void:
 	var flags := record.decode_u32(8)
 	# Vulkan's ray-facing test sees Godot's raster fronts with reversed winding.
 	var facing := RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FLIP_FACING_BIT if (flags & SURFACE_PRIMARY_CULL_BACK) != 0 else DOUBLE_SIDED
-	if _all_open or (flags & _open_flags) != 0: _cut[id] = true
+	var cut := _all_open or (flags & _open_flags) != 0
+	if cut: _cut[id] = true
 	else: _cut.erase(id)
-	if slot.facing != facing: _changed[id] = true
+	if slot.facing != facing or slot.cut != cut: _changed[id] = true
 	slot.facing = facing
+	slot.cut = cut
 	record = record.duplicate()
 	if record.size() < SLOT_BYTES: record.append_array(PackedInt32Array([-1, -1, 0, 0]).to_byte_array())
 	record.encode_u32(0, slot.corner)
@@ -1068,7 +1074,7 @@ func _describe(entry: Array, slot: Dictionary, instance: RDAccelerationStructure
 	instance.transform = entry[1]
 	instance.id = slot.index | (int(entry[3]) << 16 if entry.size() > 3 else 0)
 	instance.mask = entry[2]
-	instance.flags = slot.facing
+	instance.flags = slot.facing | (RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_FORCE_NO_OPAQUE_BIT if _ray_queries and slot.cut else 0)
 	instance.blas = slot.blas
 	instance.hit_sbt_range = _hit_range
 	return instance
