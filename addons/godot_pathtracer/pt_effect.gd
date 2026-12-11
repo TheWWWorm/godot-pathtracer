@@ -169,7 +169,7 @@ var _frame_buffer := RID()
 var _light_buffer := RID()
 var _lamp_cells := RID()
 var _light_count := -1
-var _lights_sent := PackedFloat32Array()
+var _lights_sent := PackedByteArray()
 var _albedo := RID()
 var _sheets := RID()
 var _sampler := RID()
@@ -1103,10 +1103,11 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 		lights.append_array(glow_lights)
 		lights.append_array(turns)
 	light_count = mini(light_count, light_limit)
-	if not lights.is_empty() and (lights != _lights_sent or light_count != _light_count):
-		_rd.buffer_update(_light_buffer, 0, mini(lights.size(), light_limit * LIGHT_FLOATS) * 4, lights.to_byte_array())
+	var light_bytes := lights.to_byte_array()
+	if not lights.is_empty() and (light_bytes != _lights_sent or light_count != _light_count):
+		_rd.buffer_update(_light_buffer, 0, mini(light_bytes.size(), light_limit * LIGHT_FLOATS * 4), light_bytes)
 		if light_count > SHADERS.FEW_LAMPS: _sort_lamps(light_count)
-	_lights_sent = lights
+	_lights_sent = light_bytes
 	_light_count = light_count
 	var samples := maxi(int(frame.get("samples", 1)), 1)
 	# (the images' half floats lose the small steps of a very long average)

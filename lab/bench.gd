@@ -22,6 +22,7 @@ const VIEWS := {"above": [Vector3(0, 19, 15), Vector3(0, 0, 1)], "street": [Vect
 
 var _movers: Array[MeshInstance3D] = []
 var _homes: Array[Vector3] = []
+var _lamps: Array[OmniLight3D] = []
 var _clock := 0.0
 var _still := false
 
@@ -38,6 +39,8 @@ func _process(delta: float) -> void:
 	_place()
 
 func _place() -> void:
+	# Every fourth lamp flickers, as a fire does.
+	for i in range(0, _lamps.size(), 4): _lamps[i].light_energy = 1.5 + 0.1 * sin(_clock * 9.0 + i)
 	for i in _movers.size():
 		_movers[i].position = _homes[i] + Vector3(sin(_clock * 0.9 + i), 0, cos(_clock * 0.7 + i * 2.0)) * 1.5
 		_movers[i].rotation.y = _clock + i
@@ -208,3 +211,4 @@ func _build() -> void:
 		lamp.light_energy = 1.5
 		lamp.omni_range = 6.0
 		add_child(lamp)
+		_lamps.append(lamp)
