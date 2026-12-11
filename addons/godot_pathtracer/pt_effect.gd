@@ -265,6 +265,8 @@ func _init(setup := {}) -> void:
 	var device := RenderingServer.get_rendering_device()
 	_ray_queries = allow_ray_queries and device != null and device.has_feature(RenderingDevice.SUPPORTS_RAY_QUERY)
 	_sources = SHADERS.sources(setup, _ray_queries)
+	# (a checkout with Windows line ends would break the macros that run over several lines)
+	for program: String in _sources: _sources[program] = String(_sources[program]).replace("\r", "")
 	_vertex_ranges = Ranges.new(_vertex_capacity)
 	_corner_ranges = Ranges.new(_corner_capacity)
 

@@ -767,12 +767,8 @@ bool opened(vec3 origin, vec3 direction) {
 
 #if PT_QUERIES
 // Takes over into `payload` what the query is at: false what it passes, true where it ended.
-#define TAKE(ended) \
-	payload.distance = rayQueryGetIntersectionTEXT(query, ended); \
-	payload.instance = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, ended)); \
-	payload.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, ended)); \
-	payload.bary = rayQueryGetIntersectionBarycentricsEXT(query, ended); \
-	if (ended || PT_WORLD_UV != 0) pack_basis(rayQueryGetIntersectionObjectToWorldEXT(query, ended), payload.basis);
+// (One line: in a checkout with Windows line ends, GDScript would eat a backslash at a line's end.)
+#define TAKE(ended) payload.distance = rayQueryGetIntersectionTEXT(query, ended); payload.instance = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, ended)); payload.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, ended)); payload.bary = rayQueryGetIntersectionBarycentricsEXT(query, ended); if (ended || PT_WORLD_UV != 0) pack_basis(rayQueryGetIntersectionObjectToWorldEXT(query, ended), payload.basis);
 
 // Traces one ray past what is cut away (pt_effect.gd makes only that other than opaque).
 void pass_through(uint flags, uint mask, vec3 origin, vec3 direction, float max_distance) {
