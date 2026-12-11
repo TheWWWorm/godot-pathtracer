@@ -1029,7 +1029,7 @@ func _moving_list(entries: Array, reach: AABB, fresh: bool) -> Array[RDAccelerat
 			and (not bounded or not slot.box.has_surface() or reach.intersects(entry[1] * slot.box))
 		var instance := _dynamic_pool[i]
 		# (most have only moved)
-		if shown and i < known and _moving_kept[i] and entry.size() == 3 and entry[0] == _last_instances[i][0] and entry[2] == _last_instances[i][2]:
+		if shown and i < known and _moving_kept[i] and entry.size() == 3 and _last_instances[i].size() == 3 and entry[0] == _last_instances[i][0] and entry[2] == _last_instances[i][2]:
 			instance.transform = entry[1]
 		elif shown: _describe(entry, slot, instance)
 		_moving_kept[i] = 1 if shown else 0
