@@ -112,6 +112,7 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `RAY_OFFSET(d)` | 0.02 + 0.001 d | How far above a surface `d` metres away its rays begin, against surfaces that shadow themselves |
 | `MOVING_HISTORY` | 4.0 | Frames of light kept on something that moves |
 | `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
+| `PT_KEPT_LIGHT` | 1 | Where a bounce or a reflection lands on something the last frame showed, it takes the light gathered there. 0: it works that out anew, with more rays. For a game whose `pt_hook_lighting` makes light brighter than it is, which would then feed on itself |
 | `PT_SEPARATE_SURFACES` | 0 | 1: light is never smoothed from one object to another, for flat cards that face alike |
 | `PT_SOLID_SHADOWS` | 0 | 1: cutouts shade like solid surfaces. Faster where there are many |
 | `PT_MATCH_OPEN` | 0 | 1: what `pt_hook_open` opens is open to the camera too, where the raster cuts it away as well |
@@ -155,6 +156,8 @@ The slot flags `SLOT_USER_A`, `_B` and `_C` are the game's to use.
   `motion` to `false`.
 - Reading a mesh back from the card stalls the frame. Ask `PtScene.is_read` first
   and put the others off, a few a frame; `pt_tracer.gd` does.
+- Many lamps are cheap where few of them reach the same place: give each the reach
+  it needs, no more.
 - Glowing lamps cost a shadow ray wherever they reach. A scene full of them
   wants a low `glow_limit`.
 - A ray costs by what the shader keeps while it is on its way. A hook that

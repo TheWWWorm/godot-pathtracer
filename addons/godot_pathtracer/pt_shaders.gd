@@ -73,6 +73,13 @@ layout(set = 0, binding = 5) uniform sampler2DArray albedo;
 // cone exponent, distance decay, shadow clearance (negative for the viewer's
 // own lights), light_specular.
 layout(set = 0, binding = 6, std430) readonly buffer Lights { vec4 lights[]; };
+// Which lights reach where (see LAMP_CELLS): a box of cells, and for each a bit a light.
+layout(set = 0, binding = 11, std430) readonly buffer LampCells {
+	vec4 lamp_low;       // the box's corner
+	vec4 lamp_scale;     // cells a metre
+	uvec4 lamp_size;     // how many cells each way
+	uint lamp_cells[];
+};
 // Triangles of glowing surfaces, by corner / 3: an alias table that picks one by its area (Vose).
 layout(set = 0, binding = 9, std430) readonly buffer Glows { vec2 glows[]; };
 layout(set = 0, binding = 7) uniform sampler2D sky_picture;   // all round, linear (see sky_at)
@@ -118,6 +125,7 @@ const uint RAY_SUN = 15u;      // what shadows the sun
 const uint RAY_MATCH = 41u;    // what the raster draws: GEOMETRY, OWN_GEOMETRY, NO_SUN
 const uint RAY_ALL = 47u;      // all that is solid: RAY_SUN and NO_SUN
 const uint NO_SLOT = 0xffffffffu;
+const uint NO_LIGHT = 0xffffffffu;
 const uint NO_TEXTURE = 0xffffffffu;
 
 // What a ray carries: the hit stage's report. Kept small, as every ray pays for it.
@@ -315,6 +323,76 @@ void main() {
 }
 """
 
+## Up to so many lights need no cells: going through them all is as fast.
+const FEW_LAMPS := 4
+const MAX_LAMP_CELLS := 8192
+## Sorts the lights into the cells of a box round them, by where they reach:
+## a ray then goes through the few that light its surroundings, rather than
+## through them all. The cells on the rim go on for ever, so the box may leave
+## out what lies far off.
+const LAMP_CELLS := """
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Lights { vec4 lights[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer LampCells {
+	vec4 lamp_low;
+	vec4 lamp_scale;
+	uvec4 lamp_size;
+	uint lamp_cells[];
+};
+layout(push_constant, std430) uniform Push {
+	uint count;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+} push;
+
+const uint MOST = 8192u;   // MAX_LAMP_CELLS
+
+void main() {
+	// Every invocation works the box out for itself: there are few lights.
+	float mean = 0.0;
+	for (uint i = 0u; i < push.count; i++) mean += lights[i * 4u + 1u].w / float(push.count);
+	vec3 low = vec3(1e9), high = vec3(-1e9);
+	for (uint i = 0u; i < push.count; i++) {
+		vec3 place = lights[i * 4u].xyz;
+		float reach = max(min(lights[i * 4u + 1u].w, mean), 0.5);
+		low = min(low, place - reach);
+		high = max(high, place + reach);
+	}
+	vec3 extent = high - low;
+	float side = pow(extent.x * extent.y * extent.z / (0.75 * float(MOST)), 1.0 / 3.0);
+	uvec3 size = uvec3(1u);
+	for (int i = 0; i < 64; i++) {
+		vec3 wanted = clamp(floor(extent / side), vec3(1.0), vec3(1024.0));
+		size = uvec3(wanted);
+		if (wanted.x * wanted.y * wanted.z <= float(MOST)) break;
+		side *= 1.1;
+	}
+	if (gl_GlobalInvocationID.x == 0u) {
+		lamp_low = vec4(low, 0.0);
+		lamp_scale = vec4(vec3(size) / extent, 0.0);
+		lamp_size = uvec4(size, 0u);
+	}
+	uint index = gl_GlobalInvocationID.x;
+	if (index >= size.x * size.y * size.z) return;
+	uvec3 cell = uvec3(index % size.x, index / size.x % size.y, index / (size.x * size.y));
+	vec3 from = low + extent * vec3(cell) / vec3(size), to = low + extent * vec3(cell + 1u) / vec3(size);
+	from = mix(from, vec3(-1e9), equal(cell, uvec3(0u)));
+	to = mix(to, vec3(1e9), equal(cell + 1u, size));
+	uint words = (push.count + 31u) / 32u;
+	for (uint w = 0u; w < words; w++) {
+		uint bits = 0u;
+		for (uint i = w * 32u; i < min(w * 32u + 32u, push.count); i++) {
+			vec3 place = lights[i * 4u].xyz;
+			// (a hair wider, as a point on an edge may round to either side)
+			if (distance(clamp(place, from, to), place) < lights[i * 4u + 1u].w * 1.001 + 0.002) bits |= 1u << (i & 31u);
+		}
+		lamp_cells[index * words + w] = bits;
+	}
+}
+"""
+
 ## The ray generation stage's functions: sampling, materials, lights, hits.
 const LIBRARY := """
 layout(location = 0) rayPayloadEXT Report report;
@@ -432,6 +510,21 @@ layout(set = 1, binding = 15, r16f) uniform writeonly image2D mark_out;   // whi
 #endif
 #ifndef INDIRECT_CLAMP
 #define INDIRECT_CLAMP 1.5   // firefly clamp of one bounce path
+#endif
+#ifndef PT_KEPT_LIGHT
+#define PT_KEPT_LIGHT 1   // 0: bounces never take the light of what they find from the last frame
+#endif
+#ifndef PT_LAMP_CELLS
+#define PT_LAMP_CELLS 1   // 0: every ray goes through all the lights
+#endif
+#ifndef PT_ONE_SHADOW
+#define PT_ONE_SHADOW 1   // 0: where a bounce lands, the sun and a lamp get a shadow ray each
+#endif
+#ifndef PT_KEPT_REFLECTIONS
+#define PT_KEPT_REFLECTIONS PT_KEPT_LIGHT   // the same of reflections
+#endif
+#ifndef PT_ROULETTE
+#define PT_ROULETTE 1
 #endif
 #ifndef METAL_DIFFUSE
 #define METAL_DIFFUSE 0.0   // the diffuse light a bare metal still shows (none, in truth)
@@ -770,17 +863,27 @@ float reach_window(float d, float reach) {
 // The viewer's own lights (a flashlight held inside the body) ignore the
 // viewer's own proxies and geometry. `roughness` 0 skips the highlight; highlights below SPHERE_ROUGHNESS come
 // from reflection rays instead, and rect lights are seen by reflection rays as the surface they are.
-// A mask of 0 casts no shadow ray.
-vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level, vec3 v, float roughness, float f0, inout vec3 specular) {
+// A mask of 0 casts no shadow ray. `sun` is what the sun would give here, where it is to be
+// one of them (so that both share a shadow ray), else none.
+vec3 lit_by_one(vec3 p, vec3 n, uint mask, inout uint state, inout float level, vec3 v, float roughness, float f0, inout vec3 specular, vec3 sun) {
 	level = 0.0;
 	specular = vec3(0.0);
 	uint count = frame.counts.x;
-	if (count == 0u) return vec3(0.0);
-	float total = 0.0, chosen_weight = 0.0;
-	uint chosen = 0u;
+	float sun_weight = dot(sun, vec3(0.3, 0.6, 0.1));
+	if (count == 0u && sun_weight <= 0.0) return vec3(0.0);
+	float total = sun_weight, chosen_weight = sun_weight;
+	uint chosen = NO_LIGHT;
 	float pick = random(state);
-	for (uint i = 0u; i < count; i++) {
-		// Out of reach: most are, so read no more of it than that takes.
+	uint words = (count + 31u) / 32u, cell = 0u;
+	bool few = PT_LAMP_CELLS == 0 || count <= PT_FEW_LAMPS;
+	if (!few) {
+		uvec3 at = uvec3(clamp((p - lamp_low.xyz) * lamp_scale.xyz, vec3(0.0), vec3(lamp_size.xyz) - 1.0));
+		cell = (at.x + lamp_size.x * (at.y + lamp_size.y * at.z)) * words;
+	}
+	for (uint w = 0u; w < words; w++)
+	for (uint bits = few ? (w * 32u + 32u <= count ? ~0u : (1u << (count & 31u)) - 1u) : lamp_cells[cell + w]; bits != 0u; bits &= bits - 1u) {
+		uint i = w * 32u + uint(findLSB(bits));
+		// Out of reach: read no more of it than that takes.
 		vec4 place = lights[i * 4u], colour = lights[i * 4u + 1u];
 		vec3 to = place.xyz - p;
 		float d = dot(to, to);
@@ -806,16 +909,17 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 		} else {
 			bright = dot(colour.rgb, vec3(0.3, 0.6, 0.1)) * pt_hook_falloff(i, d) * spot_cone(spot, extra, -l);
 		}
-		float w = bright * turned;
-		if (w <= 0.0) continue;
+		float weight = bright * turned;
+		if (weight <= 0.0) continue;
 		level += bright * max(facing, 0.0);
-		total += w;
+		total += weight;
 		// One number picks among them all: what is left of it after each choice is as random.
-		float share = w / total;
-		if (pick < share) { chosen = i; chosen_weight = w; pick /= share; }
+		float share = weight / total;
+		if (pick < share) { chosen = i; chosen_weight = weight; pick /= share; }
 		else pick = (pick - share) / max(1.0 - share, 1e-6);
 	}
 	if (total <= 0.0 || chosen_weight <= 0.0) return vec3(0.0);
+	if (chosen == NO_LIGHT) return occluded(p, frame.sun_direction.xyz, 200.0, RAY_SUN) ? vec3(0.0) : sun * total / chosen_weight;
 	vec4 place = lights[chosen * 4u], colour = lights[chosen * 4u + 1u];
 	vec4 spot = lights[chosen * 4u + 2u], extra = lights[chosen * 4u + 3u];
 	// Towards a point of it, what arrives from there, and the shadow ray's
@@ -888,13 +992,17 @@ vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level,
 		shines = true;
 	}
 	if (shadow_mask != 0u && occluded(p, direction, open, shadow_mask)) return vec3(0.0);
-	received = pt_hook_lamps(received * total / chosen_weight, total);
+	received = pt_hook_lamps(received * total / chosen_weight, total - sun_weight);
 	// The viewer's own omni lights light the hero but draw no highlight.
 	bool own_fill = extra.z < 0.0 && spot.w < -1.5;
 	// Mirrors (below SPHERE_ROUGHNESS) show the light's sphere through reflection rays and keep a softer
 	// highlight here, so a mirror and the rough surface around it agree.
 	if (shines && roughness > 0.0 && !own_fill) specular = received * specular_ggx(n, v, direction, max(roughness, SPHERE_ROUGHNESS), f0) * max(extra.w, 0.0);
 	return received * pt_hook_cosine(n_dot_l);
+}
+
+vec3 point_light(vec3 p, vec3 n, uint mask, inout uint state, inout float level, vec3 v, float roughness, float f0, inout vec3 specular) {
+	return lit_by_one(p, n, mask, state, level, v, roughness, f0, specular, vec3(0.0));
 }
 
 // Omni lights crossed by a reflection ray before t_max, as soft glowing spheres (their raster halo
@@ -944,6 +1052,28 @@ vec3 mapped_normal(inout Payload hit, Slot look) {
 	return normalize(hit.normal * m.z + t * m.x - bt * m.y);
 }
 
+// The light a place received in the last frame, where that showed it: of every
+// kind and many frames gathered, for no rays at all.
+bool kept_light(vec3 p, vec3 n, uint slot, out vec3 light) {
+	light = vec3(0.0);
+	if (PT_KEPT_LIGHT == 0 || (frame.info.w & 1u) != 0u) return false;
+	// (metals show little of the light they receive, so little of it is there)
+	if (((slots[slot].geometry.z >> 21u) & 7u) != 0u) return false;
+	vec4 clip = frame.previous_view_projection * vec4(p, 1.0);
+	if (clip.w <= 0.0 || any(greaterThanEqual(abs(clip.xy), vec2(clip.w)))) return false;
+	ivec2 q = ivec2((clip.xy / clip.w * 0.5 + 0.5) * vec2(frame.info.yz)) / pt_scale();
+	vec4 guide = imageLoad(previous_guide, q);
+	float expected = distance(p, frame.previous_camera_position.xyz);
+	if (frame.inv_projection[2][3] == 0.0) {
+		// An orthographic camera: from the plane it looks from (as it lies now).
+		vec4 near = frame.inv_projection * vec4(0.0, 0.0, 1.0, 1.0);
+		expected = near.z / near.w - dot(p - frame.previous_camera_position.xyz, frame.camera[2].xyz);
+	}
+	if (guide.w == 0.0 || abs(guide.w - expected) > 0.01 * expected + 0.03 || dot(guide.xyz, n) < 0.8) return false;
+	light = imageLoad(previous_light, q).rgb;
+	return dot(light, vec3(1.0)) > 1e-4;   // (none: glass, which may lie just before it)
+}
+
 // The light leaving a hit towards the ray that found it: its emission, and its
 // albedo times the sun, one lamp and the sky's flat light (open: the share of it that gets there).
 vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, bool mirrored, inout uint state) {
@@ -961,12 +1091,20 @@ vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, bool mirrored, ino
 	h.emission = surface_emission(look, hit.uv, 1.0);
 	pt_hook_hit(h);
 	vec3 q = h.position + hit.normal * 0.03;
+#if PT_KEPT_REFLECTIONS
+	vec3 kept;
+	if (kept_light(h.position, h.normal, h.slot, kept)) return h.emission + h.albedo * kept;
+#endif
 	vec3 incoming = frame.ambient.rgb * frame.tuning.x * open;
 	float nl = dot(h.normal, frame.sun_direction.xyz);
-	if (nl > 0.0 && frame.sun_color.w > 0.5 && !occluded(q, frame.sun_direction.xyz, 200.0, RAY_SUN)) incoming += pt_hook_sun(nl, h.slot);
 	float level;
 	vec3 unused_specular;
+#if PT_ONE_SHADOW
+	incoming += lit_by_one(q, h.normal, RAY_ALL, state, level, -d, 0.0, 0.04, unused_specular, nl > 0.0 && frame.sun_color.w > 0.5 ? pt_hook_sun(nl, h.slot) : vec3(0.0));
+#else
+	if (nl > 0.0 && frame.sun_color.w > 0.5 && !occluded(q, frame.sun_direction.xyz, 200.0, RAY_SUN)) incoming += pt_hook_sun(nl, h.slot);
 	incoming += point_light(q, h.normal, RAY_ALL, state, level, -d, 0.0, 0.04, unused_specular);
+#endif
 	return h.emission + h.albedo * incoming;
 }
 
@@ -1478,16 +1616,31 @@ void main() {
 			n = hit_normal;
 			path_mask = RAY_ALL;
 			vec3 incoming = vec3(0.0);
+			if (PT_KEPT_LIGHT != 0 && kept_light(h.position, h.normal, h.slot, incoming)) {
+				indirect += throughput * incoming;
+				break;
+			}
 			float hit_n_dot_l = dot(n, sun);
-			if (hit_n_dot_l > 0.0 && frame.sun_color.w > 0.5 && !occluded(p, sun, 200.0, RAY_SUN))
-				incoming += pt_hook_sun(hit_n_dot_l, h.slot);
 			float bounce_level;
 			vec3 unused_specular;
+#if PT_ONE_SHADOW
+			incoming += lit_by_one(p, n, LAMP_BOUNCE_SHADOWS != 0 ? RAY_ALL : 0u, state, bounce_level, v, 0.0, 0.04, unused_specular, hit_n_dot_l > 0.0 && frame.sun_color.w > 0.5 ? pt_hook_sun(hit_n_dot_l, h.slot) : vec3(0.0));
+#else
+			if (hit_n_dot_l > 0.0 && frame.sun_color.w > 0.5 && !occluded(p, sun, 200.0, RAY_SUN))
+				incoming += pt_hook_sun(hit_n_dot_l, h.slot);
 			incoming += point_light(p, n, LAMP_BOUNCE_SHADOWS != 0 ? RAY_ALL : 0u, state, bounce_level, v, 0.0, 0.04, unused_specular);
+#endif
 			// Past the last hit, a share of the sky stands in for the rest.
 			if (i == BOUNCES - 1) incoming += frame.ambient.rgb * frame.ambient.w * frame.tuning.x;
 			indirect += throughput * incoming;
-			if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01) break;
+			// The darker what it has met, the sooner a path ends; those that go on stand for those that do not.
+			float worth = max(throughput.r, max(throughput.g, throughput.b));
+#if PT_ROULETTE
+			if (random(state) >= worth) break;
+			throughput /= min(worth, 1.0);
+#else
+			if (worth < 0.01) break;
+#endif
 		}
 		// Firefly clamp: a bounce landing right beside a lamp (its head, a wall under a sconce) would
 		// otherwise leave single bright pixels the history cannot average away.
@@ -1859,12 +2012,12 @@ vec3 pt_hook_composite(PtPixel p) {
 ## size of frame.user[], "user_textures" how many textures the game brings.
 static func sources(setup: Dictionary) -> Dictionary:
 	var head := "#version 460\n"
-	var defines := "#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_MOTION %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
-		int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), int(bool(setup.get("motion", true))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
+	var defines := "#define PT_FEW_LAMPS %du\n#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_MOTION %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
+		FEW_LAMPS, int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), int(bool(setup.get("motion", true))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
 	var ray_head := head + "#extension GL_EXT_ray_tracing : require\n" + defines + FRAME + SCENE
 	var screen_head := head + defines + FRAME
 	return {"expand": head + defines + FRAME.replace("set = 0, binding = 0", "set = 1, binding = 0") + EXPAND.replace("//DEFORM", String(setup.get("deform", ""))),
-		"skin": SKIN, "filter": screen_head + FILTER,
+		"skin": SKIN, "lamps": LAMP_CELLS, "filter": screen_head + FILTER,
 		"composite": screen_head + COMPOSITE + String(setup.get("composite_hooks", "")) + "\n" + DEFAULT_COMPOSITE_HOOKS,
 		"raygen": ray_head + LIBRARY + String(setup.get("hooks", "")) + "\n" + DEFAULT_HOOKS + RAYGEN,
 		"closest_hit": ray_head + CLOSEST_HIT, "miss": ray_head + MISS}

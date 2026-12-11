@@ -26,7 +26,11 @@ and fail on purpose. When a change is meant to alter the picture, look at
 To time a change fairly on a busy graphics card, put one side of it behind a
 macro and let the lab time both by turns:
 
-    godot --path . --disable-vsync -- --ab=MY_MACRO
+    godot --path . --disable-vsync res://lab/bench.tscn -- --ab=MY_MACRO:0 --picture
+
+That is the benchmark: a street with hundreds of things and 48 lamps, at
+1920x1080. `--picture` also says whether the two look the same and which is the
+noisier. `-- --bench` just times it.
 
 Then put it in a game, and check the game before committing there:
 

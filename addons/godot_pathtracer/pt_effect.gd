@@ -150,6 +150,8 @@ var _expand_shader := RID()
 var _expand_pipeline := RID()
 var _skin_shader := RID()
 var _skin_pipeline := RID()
+var _lamp_shader := RID()
+var _lamp_pipeline := RID()
 var _trace_shader := RID()
 var _trace_pipeline := RID()
 var _filter_shader := RID()
@@ -165,6 +167,9 @@ var _jobs := RID()
 var _slot_buffer := RID()
 var _frame_buffer := RID()
 var _light_buffer := RID()
+var _lamp_cells := RID()
+var _light_count := -1
+var _lights_sent := PackedFloat32Array()
 var _albedo := RID()
 var _sheets := RID()
 var _sampler := RID()
@@ -420,7 +425,7 @@ func _compile_programs() -> void:
 	var compiled := {}
 	var device := RenderingServer.get_rendering_device()
 	if device != null:
-		for program: String in ["expand", "skin", "filter", "composite"]:
+		for program: String in ["expand", "skin", "lamps", "filter", "composite"]:
 			var source := RDShaderSource.new()
 			source.language = RenderingDevice.SHADER_LANGUAGE_GLSL
 			source.source_compute = _sources[program]
@@ -512,14 +517,16 @@ func _prepare() -> bool:
 	var compute: Array = [RenderingDevice.SHADER_STAGE_COMPUTE]
 	_expand_shader = _create(programs.get("expand"), compute, "PT expand")
 	_skin_shader = _create(programs.get("skin"), compute, "PT skin")
+	_lamp_shader = _create(programs.get("lamps"), compute, "PT lamps")
 	_filter_shader = _create(programs.get("filter"), compute, "PT filter")
 	_composite_shader = _create(programs.get("composite"), compute, "PT composite")
 	_trace_shader = _create(programs.get("trace"), [RenderingDevice.SHADER_STAGE_RAYGEN,
 		RenderingDevice.SHADER_STAGE_CLOSEST_HIT, RenderingDevice.SHADER_STAGE_MISS], "PT trace")
-	for shader: RID in [_expand_shader, _skin_shader, _filter_shader, _composite_shader, _trace_shader]:
+	for shader: RID in [_expand_shader, _skin_shader, _lamp_shader, _filter_shader, _composite_shader, _trace_shader]:
 		if not shader.is_valid(): return false
 	_expand_pipeline = _rd.compute_pipeline_create(_expand_shader)
 	_skin_pipeline = _rd.compute_pipeline_create(_skin_shader)
+	_lamp_pipeline = _rd.compute_pipeline_create(_lamp_shader)
 	_filter_pipeline = _rd.compute_pipeline_create(_filter_shader)
 	_composite_pipeline = _rd.compute_pipeline_create(_composite_shader)
 	_trace_pipeline = _rays_pipeline(_rd, _trace_shader)
@@ -539,6 +546,7 @@ func _prepare() -> bool:
 	_slot_buffer = _rd.storage_buffer_create(object_capacity * SLOT_BYTES)
 	_frame_buffer = _rd.storage_buffer_create(_frame_bytes)
 	_light_buffer = _rd.storage_buffer_create(light_limit * LIGHT_FLOATS * 4)
+	_lamp_cells = _rd.storage_buffer_create(48 + SHADERS.MAX_LAMP_CELLS * ((light_limit + 31) / 32) * 4)
 	var format := RDTextureFormat.new()
 	format.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
 	format.width = layer_size
@@ -577,7 +585,7 @@ func _prepare() -> bool:
 	_black = _rd.texture_create(dot, RDTextureView.new(), [PackedByteArray([0, 0, 0, 255])])
 	_glows = _rd.storage_buffer_create((_corner_capacity / 3 + 1) * 8)
 	_deforms = _rd.storage_buffer_create(maxi(object_capacity * _deform_vec4, 1) * 16)
-	for rid: RID in [_expand_pipeline, _skin_pipeline, _filter_pipeline, _composite_pipeline, _source, _source_uv, _indices, _corner_uv, _jobs,
+	for rid: RID in [_expand_pipeline, _skin_pipeline, _lamp_pipeline, _filter_pipeline, _composite_pipeline, _lamp_cells, _source, _source_uv, _indices, _corner_uv, _jobs,
 			_corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sampler, _nearest, _smooth, _black, _deforms, _glows]:
 		if not rid.is_valid(): return false
 	return true
@@ -1095,8 +1103,11 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 		lights.append_array(glow_lights)
 		lights.append_array(turns)
 	light_count = mini(light_count, light_limit)
-	if not lights.is_empty():
+	if not lights.is_empty() and (lights != _lights_sent or light_count != _light_count):
 		_rd.buffer_update(_light_buffer, 0, mini(lights.size(), light_limit * LIGHT_FLOATS) * 4, lights.to_byte_array())
+		if light_count > SHADERS.FEW_LAMPS: _sort_lamps(light_count)
+	_lights_sent = lights
+	_light_count = light_count
 	var samples := maxi(int(frame.get("samples", 1)), 1)
 	# (the images' half floats lose the small steps of a very long average)
 	var history := maxi(int(frame.history), mini(int(frame.history) * samples, 256))
@@ -1118,6 +1129,17 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	_previous_view_projection = view_projection
 	_previous_camera = camera.origin
 	_frame_number += 1
+
+# Which lamps reach where, for the rays.
+func _sort_lamps(count: int) -> void:
+	var list := _rd.compute_list_begin()
+	_rd.compute_list_bind_compute_pipeline(list, _lamp_pipeline)
+	var lamp_set: Array[RDUniform] = [_storage(0, _light_buffer), _storage(1, _lamp_cells)]
+	_rd.compute_list_bind_uniform_set(list, UniformSetCacheRD.get_cache(_lamp_shader, 0, lamp_set), 0)
+	var push := PackedInt32Array([count, 0, 0, 0]).to_byte_array()
+	_rd.compute_list_set_push_constant(list, push, push.size())
+	_rd.compute_list_dispatch(list, SHADERS.MAX_LAMP_CELLS / 64, 1, 1)
+	_rd.compute_list_end()
 
 ## The same frame's next sample: new numbers, over what the one before it left.
 func _next_sample() -> void:
@@ -1170,7 +1192,7 @@ func _bindings(parity: int, key: Array, passes: int, textures: Array[RID]) -> Ar
 	tlas.add_id(_tlas)
 	var frame_only: Array[RDUniform] = [frame_uniform()]
 	var common: Array[RDUniform] = [frame_only[0], tlas, _storage(2, _corners), _storage(3, _corner_uv), _storage(4, _slot_buffer), _sampled(5, _albedo, _sampler),
-		_storage(6, _light_buffer), _storage(9, _glows), _sampled(7, _sky if _sky.is_valid() else _black, _smooth)]
+		_storage(6, _light_buffer), _storage(9, _glows), _storage(11, _lamp_cells), _sampled(7, _sky if _sky.is_valid() else _black, _smooth)]
 	if sheets > 0: common.append(_sampled(10, _sheets, _sampler))
 	if not textures.is_empty():
 		var given := RDUniform.new()
@@ -1281,9 +1303,9 @@ static func _image(binding: int, texture: RID) -> RDUniform:
 func _free_all() -> void:
 	if _rd == null: return
 	_clear_scene()
-	var owned: Array[RID] = [_tlas, _sbt, _expand_pipeline, _skin_pipeline, _trace_pipeline, _filter_pipeline, _composite_pipeline,
-		_expand_shader, _skin_shader, _trace_shader, _filter_shader, _composite_shader,
-		_source, _source_uv, _indices, _corner_uv, _jobs, _corners, _slot_buffer, _frame_buffer, _light_buffer, _albedo, _sheets, _sampler, _nearest, _smooth, _black, _sky, _deforms, _glows]
+	var owned: Array[RID] = [_tlas, _sbt, _expand_pipeline, _skin_pipeline, _lamp_pipeline, _trace_pipeline, _filter_pipeline, _composite_pipeline,
+		_expand_shader, _skin_shader, _lamp_shader, _trace_shader, _filter_shader, _composite_shader,
+		_source, _source_uv, _indices, _corner_uv, _jobs, _corners, _slot_buffer, _frame_buffer, _light_buffer, _lamp_cells, _albedo, _sheets, _sampler, _nearest, _smooth, _black, _sky, _deforms, _glows]
 	_sky_image = null
 	_free_images()
 	for rid in owned:
@@ -1291,7 +1313,8 @@ func _free_all() -> void:
 	_tlas = RID()
 	_sbt = RID()
 	_tlas_capacity = 0
-	for rid_name: StringName in [&"_expand_shader", &"_expand_pipeline", &"_skin_shader", &"_skin_pipeline", &"_trace_shader", &"_trace_pipeline",
+	_light_count = -1
+	for rid_name: StringName in [&"_expand_shader", &"_expand_pipeline", &"_skin_shader", &"_skin_pipeline", &"_lamp_shader", &"_lamp_pipeline", &"_lamp_cells", &"_trace_shader", &"_trace_pipeline",
 			&"_filter_shader", &"_filter_pipeline", &"_composite_shader", &"_composite_pipeline", &"_source", &"_source_uv", &"_indices", &"_corners", &"_corner_uv", &"_jobs",
 			&"_slot_buffer", &"_frame_buffer", &"_light_buffer", &"_albedo", &"_sheets", &"_sampler", &"_nearest", &"_smooth", &"_black", &"_sky", &"_deforms", &"_glows"]:
 		set(rid_name, RID())
