@@ -45,6 +45,7 @@ func _ready() -> void:
 		if arg == "--check": _check = true
 		elif arg == "--update": _update = true
 		elif arg == "--budget": _budget = true
+		elif arg == "--no-queries": Effect.allow_ray_queries = false   # trace as before Godot 4.8
 		elif arg == "--features": _features = true
 		elif arg.begins_with("--ab="): _ab = arg.get_slice("=", 1)
 		elif arg.begins_with("--fail="): _fail = arg.get_slice("=", 1)

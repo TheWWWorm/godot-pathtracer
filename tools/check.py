@@ -21,6 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # name, arguments for the lab
 CHECKS = [
     ("pictures", ["--check"]),
+    ("pictures without ray queries", ["--check", "--no-queries"]),
     ("quality", ["--features"]),
     ("features", ["res://lab/gallery.tscn", "--features"]),
     ("budget", ["--budget"]),
