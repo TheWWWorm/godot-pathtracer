@@ -512,22 +512,10 @@ layout(set = 1, binding = 15, r16f) uniform writeonly image2D mark_out;   // whi
 #define INDIRECT_CLAMP 1.5   // firefly clamp of one bounce path
 #endif
 #ifndef PT_KEPT_LIGHT
-#define PT_KEPT_LIGHT PT_PLAIN_LIGHT   // 1: bounces take the light of what they find from the last frame, where that shows it
+#define PT_KEPT_LIGHT PT_PLAIN_LIGHT   // 1: bounces and reflections take the light of what they find from the last frame, where that shows it
 #endif
 #ifndef PT_LAMP_CELLS
 #define PT_LAMP_CELLS PT_MANY_LIGHTS   // 0: every ray goes through all the lights
-#endif
-#ifndef PT_ONE_SHADOW
-#define PT_ONE_SHADOW 1   // 0: where a bounce lands, the sun and a lamp get a shadow ray each
-#endif
-#ifndef PT_KEPT_REFLECTIONS
-#define PT_KEPT_REFLECTIONS PT_KEPT_LIGHT   // the same of reflections
-#endif
-#ifndef PT_ONE_TRACE
-#define PT_ONE_TRACE 1   // 0: the sun picked as one of the lights is traced to from a place of its own
-#endif
-#ifndef PT_ROULETTE
-#define PT_ROULETTE 1
 #endif
 #ifndef METAL_DIFFUSE
 #define METAL_DIFFUSE 0.0   // the diffuse light a bare metal still shows (none, in truth)
@@ -927,9 +915,6 @@ vec3 lit_by_one(vec3 p, vec3 n, uint mask, inout uint state, inout float level, 
 	}
 	if (total <= 0.0 || chosen_weight <= 0.0) return vec3(0.0);
 	bool by_sun = chosen == NO_LIGHT;
-#if PT_ONE_TRACE == 0
-	if (by_sun) return occluded(p, frame.sun_direction.xyz, 200.0, RAY_SUN) ? vec3(0.0) : sun * total / chosen_weight;
-#endif
 	uint record = by_sun ? 0u : chosen * 4u;
 	vec4 place = lights[record], colour = lights[record + 1u];
 	vec4 spot = lights[record + 2u], extra = lights[record + 3u];
@@ -940,7 +925,7 @@ vec3 lit_by_one(vec3 p, vec3 n, uint mask, inout uint state, inout float level, 
 	float n_dot_l, open;
 	uint shadow_mask = mask;
 	bool shines = false;
-	if (PT_ONE_TRACE != 0 && by_sun) {
+	if (by_sun) {
 		direction = frame.sun_direction.xyz;
 		n_dot_l = 1.0;
 		open = 200.0;
@@ -1109,7 +1094,7 @@ vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, bool mirrored, ino
 	h.emission = surface_emission(look, hit.uv, 1.0);
 	pt_hook_hit(h);
 	vec3 q = h.position + hit.normal * 0.03;
-#if PT_KEPT_REFLECTIONS
+#if PT_KEPT_LIGHT
 	vec3 kept;
 	if (kept_light(h.position, h.normal, h.slot, kept)) return h.emission + h.albedo * kept;
 #endif
@@ -1117,12 +1102,7 @@ vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, bool mirrored, ino
 	float nl = dot(h.normal, frame.sun_direction.xyz);
 	float level;
 	vec3 unused_specular;
-#if PT_ONE_SHADOW
 	incoming += lit_by_one(q, h.normal, RAY_ALL, state, level, -d, 0.0, 0.04, unused_specular, nl > 0.0 && frame.sun_color.w > 0.5 ? pt_hook_sun(nl, h.slot) : vec3(0.0));
-#else
-	if (nl > 0.0 && frame.sun_color.w > 0.5 && !occluded(q, frame.sun_direction.xyz, 200.0, RAY_SUN)) incoming += pt_hook_sun(nl, h.slot);
-	incoming += point_light(q, h.normal, RAY_ALL, state, level, -d, 0.0, 0.04, unused_specular);
-#endif
 	return h.emission + h.albedo * incoming;
 }
 
@@ -1641,25 +1621,15 @@ void main() {
 			float hit_n_dot_l = dot(n, sun);
 			float bounce_level;
 			vec3 unused_specular;
-#if PT_ONE_SHADOW
 			incoming += lit_by_one(p, n, LAMP_BOUNCE_SHADOWS != 0 ? RAY_ALL : 0u, state, bounce_level, v, 0.0, 0.04, unused_specular, hit_n_dot_l > 0.0 && frame.sun_color.w > 0.5 ? pt_hook_sun(hit_n_dot_l, h.slot) : vec3(0.0));
-#else
-			if (hit_n_dot_l > 0.0 && frame.sun_color.w > 0.5 && !occluded(p, sun, 200.0, RAY_SUN))
-				incoming += pt_hook_sun(hit_n_dot_l, h.slot);
-			incoming += point_light(p, n, LAMP_BOUNCE_SHADOWS != 0 ? RAY_ALL : 0u, state, bounce_level, v, 0.0, 0.04, unused_specular);
-#endif
 			// Past the last hit, a share of the sky stands in for the rest.
 			if (i == BOUNCES - 1) incoming += frame.ambient.rgb * frame.ambient.w * frame.tuning.x;
 			indirect += throughput * incoming;
 			// The darker what it has met, the sooner a path ends; those that go on stand for those that do not.
 			if (i == BOUNCES - 1) break;
 			float worth = max(throughput.r, max(throughput.g, throughput.b));
-#if PT_ROULETTE
 			if (random(state) >= worth) break;
 			throughput /= min(worth, 1.0);
-#else
-			if (worth < 0.01) break;
-#endif
 		}
 		// Firefly clamp: a bounce landing right beside a lamp (its head, a wall under a sconce) would
 		// otherwise leave single bright pixels the history cannot average away.
@@ -1790,9 +1760,6 @@ layout(push_constant, std430) uniform Push {
 #ifndef PT_SEPARATE_SURFACES
 #define PT_SEPARATE_SURFACES 0   // 1: light is never smoothed from one object to another (flat cards that face alike)
 #endif
-#ifndef PT_NOISE_CROSS
-#define PT_NOISE_CROSS 1   // 0: the noise is averaged over the corners round a pixel too
-#endif
 #ifndef FILTER_STRENGTH
 #define FILTER_STRENGTH 3.0   // how many times the noise left a difference may be and still be blurred
 #endif
@@ -1861,7 +1828,7 @@ void main() {
 		// The noise at a pixel is itself noisy: average it over its neighbours.
 		for (int y = -1; y <= 1; y++) {
 			for (int x = -1; x <= 1; x++) {
-				if (PT_NOISE_CROSS != 0 && x != 0 && y != 0) continue;
+				if (x != 0 && y != 0) continue;
 				ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
 				vec4 cq = imageLoad(source, q);
 				// What the pass before left, below 0 where there is nothing; first, none lie at no history.
@@ -1882,6 +1849,7 @@ void main() {
 	// (a diamond of 13: the corners would carry a seventh of the weight for nearly half of the cost)
 	for (int y = -2; y <= 2; y++) {
 		for (int x = abs(y) - 2; x <= 2 - abs(y); x++) {
+			if (push.first == 0 && max(abs(x), abs(y)) > 1) continue;   // (later, nine do as well)
 			ivec2 q = pixel + ivec2(x, y) * push.step;
 			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
 			vec4 gq = imageLoad(guide, q);
