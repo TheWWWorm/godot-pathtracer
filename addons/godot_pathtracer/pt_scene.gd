@@ -196,7 +196,7 @@ func _share(key: String) -> int:
 func _define(key: String, arrays: Dictionary, look: Dictionary, dynamic: bool) -> int:
 	var id := _next_id
 	_next_id += 1
-	_ops.append(["define", id, arrays.positions, arrays.vertices, arrays.index, arrays.uv, dynamic])
+	_ops.append(["define", id, arrays.positions, arrays.vertices, arrays.index, arrays.uv, dynamic, AABB() if dynamic else arrays.get("box", AABB())])
 	_ids[key] = id
 	_keys[id] = key
 	_users[id] = 1
@@ -248,7 +248,7 @@ static func read_arrays(mesh: Mesh, index: int) -> Dictionary:
 	var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV] if arrays[Mesh.ARRAY_TEX_UV] != null else PackedVector2Array()
 	if uv.size() != vertices.size(): uv.resize(vertices.size())
 	if vertices.is_empty() or indices.is_empty(): return {}
-	var result := {"positions": vertices.to_byte_array(), "vertices": vertices.size(), "index": indices.to_byte_array(), "uv": uv.to_byte_array()}
+	var result := {"positions": vertices.to_byte_array(), "vertices": vertices.size(), "index": indices.to_byte_array(), "uv": uv.to_byte_array(), "box": mesh.get_aabb()}
 	if arrays[Mesh.ARRAY_COLOR] != null and not (arrays[Mesh.ARRAY_COLOR] as PackedColorArray).is_empty():
 		var colours: PackedColorArray = arrays[Mesh.ARRAY_COLOR]
 		var step := maxi(colours.size() / 256, 1)

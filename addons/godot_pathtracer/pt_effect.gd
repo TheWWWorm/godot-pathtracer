@@ -27,8 +27,9 @@ extends CompositorEffect
 ##   nearest                     true for nearest texels (pixel art), else linear
 ##
 ## ops, in order:
-##   ["define", id, positions, vertex count, indices, uvs, dynamic]
-##        float32 xyz, count, uint32, float32 xy bytes; dynamic: it will be posed
+##   ["define", id, positions, vertex count, indices, uvs, dynamic, box]
+##        float32 xyz, count, uint32, float32 xy bytes; dynamic: it will be posed;
+##        box (optional): the AABB it stays in, for frame.reach
 ##   ["material", id, record]                pt_scene.gd record()
 ##   ["pose", id, positions]                 new vertex positions (empty: only
 ##                                           run the deform hook again)
@@ -43,7 +44,9 @@ extends CompositorEffect
 ## frame: see _write_frame, plus "statics" (instances) with "static_version",
 ##   and optionally "groups" ([key, version, instances]) with "held_list":
 ##   objects that mostly stay put, described again only when their version
-##   changes; held_list changes whenever any of them does.
+##   changes; held_list changes whenever any of them does. Each object costs the
+##   processor about half a microsecond a frame in which any moves: "reach" (an
+##   AABB, optional) leaves out those wholly outside it. Move it in steps.
 ##
 ## Origin: Demiurges' ELPathTracing.Effect. Apache-2.0.
 
@@ -56,6 +59,7 @@ const MAX_GROUPS := 65535
 const CELL_IMAGES: Array[String] = ["light0", "light1", "guide0", "guide1", "filter0", "filter1", "sun0", "sun1", "specular0", "specular1", "mark0", "mark1"]
 const PIXEL_IMAGES: Array[String] = ["primary", "surface"]
 const DOUBLE_SIDED := RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT
+const EVERYWHERE := AABB(Vector3.ONE * -1e8, Vector3.ONE * 2e8)
 ## Callbacks between geometry rebuilds that pack a fragmented budget.
 const REBUILD_INTERVAL := 120
 ## Slot record flags (pt_shaders.gd SLOT_*).
@@ -212,7 +216,10 @@ var _changed := {}
 var _cut := {}   # ids of slots with something cut away
 var _scene_stale := true
 var _last_instances := []
-var _dynamic_pool := []
+var _dynamic_pool: Array[RDAccelerationStructureInstance] = []   # of _last_instances, by place
+var _moving_kept := PackedByteArray()   # which of them are within reach
+var _moving_reach := AABB()
+var _sets := {}   # see _bindings
 
 func _init(setup := {}) -> void:
 	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_OPAQUE
@@ -608,6 +615,7 @@ func _resize(size: Vector2i, scale: int) -> bool:
 func _free_images() -> void:
 	for rid: RID in _images.values(): _rd.free_rid(rid)
 	_images.clear()
+	_sets.clear()
 	_size = Vector2i.ZERO
 
 # -- per frame ------------------------------------------------------------------
@@ -702,6 +710,7 @@ func _clear_scene(full := true) -> void:
 	_changed.clear()
 	_scene_stale = true
 	_dynamic_pool.clear()
+	_moving_kept.clear()
 	_vertex_ranges.clear()
 	_corner_ranges.clear()
 	_next_slot = 0
@@ -750,7 +759,7 @@ func _define(op: Array) -> void:
 		jobs[g * 4 + 3] = mini(64, corners - g * 64) | slot_index << 7
 	var slot := {"index": slot_index, "vertex": vertex, "vertices": vertices, "corner": corner, "corners": corners,
 		"jobs": jobs, "rest": positions if dynamic else PackedByteArray(), "skin": {}, "blas": RID(),
-		"facing": DOUBLE_SIDED, "posed": false}
+		"facing": DOUBLE_SIDED, "posed": false, "box": op[7] if op.size() > 7 else AABB()}
 	_slots[id] = slot
 	_rd.buffer_update(_source, vertex * 12, mini(positions.size(), vertices * 12), positions)
 	_rd.buffer_update(_source_uv, vertex * 8, mini(uv_bytes.size(), vertices * 8), uv_bytes)
@@ -942,17 +951,19 @@ func _expand() -> void:
 	_scene_stale = true
 
 func _build_scene(instances: Array, frame: Dictionary) -> bool:
-	var steady := [_static_version, int(frame.get("held_list", -1))]
-	if steady != _steady_for or not _changed.is_empty():
+	var reach: AABB = frame.get("reach", AABB())
+	var steady := [_static_version, int(frame.get("held_list", -1)), reach]
+	var fresh := not _changed.is_empty()
+	if steady != _steady_for or fresh:
 		_steady_for = steady
-		_steady_list = _held_instances(frame.get("groups", []))
+		_steady_list = _held_instances(frame.get("groups", []), reach)
 		_changed.clear()
 		_scene_stale = true
 	# Nothing built, moved, come or gone: last frame's stands.
 	if not _scene_stale and instances == _last_instances: return _tlas.is_valid()
-	_last_instances = instances
 	var list := _steady_list.duplicate()
-	list.append_array(_describe(instances, _dynamic_pool))
+	list.append_array(_moving_list(instances, reach, fresh))
+	_last_instances = instances
 	if list.is_empty():
 		_scene_stale = true
 		return false
@@ -964,10 +975,11 @@ func _build_scene(instances: Array, frame: Dictionary) -> bool:
 	return not _scene_stale
 
 ## The statics and the held groups, each described again only when its version
-## or something in it changed.
-func _held_instances(groups: Array) -> Array[RDAccelerationStructureInstance]:
+## or something in it changed; those within reach.
+func _held_instances(groups: Array, reach: AABB) -> Array[RDAccelerationStructureInstance]:
 	var list: Array[RDAccelerationStructureInstance] = []
 	var described := {}
+	var bounded := reach.has_volume()
 	for group: Array in [[&"", _static_version, _statics]] + groups:
 		var held: Array = _group_lists.get(group[0], [])
 		var stale: bool = held.is_empty() or held[1] != group[1]
@@ -978,34 +990,60 @@ func _held_instances(groups: Array) -> Array[RDAccelerationStructureInstance]:
 					break
 		if stale:
 			var ids := {}
-			for entry: Array in group[2]: ids[entry[0]] = true
-			held = [group[0], group[1], _describe(group[2]), ids]
+			var made: Array[RDAccelerationStructureInstance] = []
+			var around: Array[AABB] = []
+			for entry: Array in group[2]:
+				ids[entry[0]] = true
+				var slot: Dictionary = _slots.get(entry[0], {})
+				if slot.is_empty() or not slot.posed: continue
+				made.append(_describe(entry, slot, RDAccelerationStructureInstance.new()))
+				around.append(entry[1] * slot.box if slot.box.has_surface() else EVERYWHERE)
+			held = [group[0], group[1], made, ids, around]
 		described[group[0]] = held
-		list.append_array(held[2])
+		if not bounded:
+			list.append_array(held[2])
+			continue
+		var boxes: Array[AABB] = held[4]
+		for i in boxes.size():
+			if reach.intersects(boxes[i]): list.append(held[2][i])
 	_group_lists = described
 	return list
 
-## `pool` reuses the instance descriptions of the moving objects from frame to
-## frame.
-func _describe(entries: Array, pool: Array = []) -> Array[RDAccelerationStructureInstance]:
+## The moving objects. One as it was last frame keeps its description: making
+## it anew costs more than all the rest here.
+func _moving_list(entries: Array, reach: AABB, fresh: bool) -> Array[RDAccelerationStructureInstance]:
+	var known := 0 if fresh or reach != _moving_reach else mini(_last_instances.size(), _moving_kept.size())
+	_moving_reach = reach
+	var bounded := reach.has_volume()
 	var list: Array[RDAccelerationStructureInstance] = []
-	var reuse := pool.size()
-	for entry: Array in entries:
+	for i in entries.size():
+		var entry: Array = entries[i]
+		if i < known and entry == _last_instances[i]:
+			if _moving_kept[i]: list.append(_dynamic_pool[i])
+			continue
+		if i == _dynamic_pool.size():
+			_dynamic_pool.append(RDAccelerationStructureInstance.new())
+			_moving_kept.append(0)
 		var slot: Dictionary = _slots.get(entry[0], {})
-		if slot.is_empty() or not slot.posed: continue
-		var instance: RDAccelerationStructureInstance
-		if list.size() < reuse: instance = pool[list.size()]
-		else:
-			instance = RDAccelerationStructureInstance.new()
-			pool.append(instance)
-		instance.transform = entry[1]
-		instance.id = slot.index | (int(entry[3]) << 16 if entry.size() > 3 else 0)
-		instance.mask = entry[2]
-		instance.flags = slot.facing
-		instance.blas = slot.blas
-		instance.hit_sbt_range = _hit_range
-		list.append(instance)
+		var shown: bool = not slot.is_empty() and slot.posed \
+			and (not bounded or not slot.box.has_surface() or reach.intersects(entry[1] * slot.box))
+		var instance := _dynamic_pool[i]
+		# (most have only moved)
+		if shown and i < known and _moving_kept[i] and entry.size() == 3 and entry[0] == _last_instances[i][0] and entry[2] == _last_instances[i][2]:
+			instance.transform = entry[1]
+		elif shown: _describe(entry, slot, instance)
+		_moving_kept[i] = 1 if shown else 0
+		if shown: list.append(instance)
 	return list
+
+func _describe(entry: Array, slot: Dictionary, instance: RDAccelerationStructureInstance) -> RDAccelerationStructureInstance:
+	instance.transform = entry[1]
+	instance.id = slot.index | (int(entry[3]) << 16 if entry.size() > 3 else 0)
+	instance.mask = entry[2]
+	instance.flags = slot.facing
+	instance.blas = slot.blas
+	instance.hit_sbt_range = _hit_range
+	return instance
 
 # -- passes ---------------------------------------------------------------------
 
@@ -1032,15 +1070,11 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	var view_projection := projection * Projection(camera.affine_inverse())
 	var flags := (1 if history_reset else 0) | int(frame.get("view_flags", 0)) | (16 if moves else 0) | (0 if _cut.is_empty() else 32)
 	history_reset = false
-	var data := PackedByteArray()
-	data.resize(_frame_bytes)
-	var at := 0
+	var head := PackedVector4Array()
 	for matrix: Projection in [projection.inverse(), Projection(camera), _previous_view_projection]:
-		for column: Vector4 in [matrix.x, matrix.y, matrix.z, matrix.w]:
-			at = _put4(data, at, column)
-	at = _put4(data, at, Vector4(camera.origin.x, camera.origin.y, camera.origin.z, 1.0))
-	at = _put4(data, at, Vector4(_previous_camera.x, _previous_camera.y, _previous_camera.z, 1.0))
-	for key: String in ["sun_direction", "sun_color", "ambient"]: at = _put4(data, at, frame[key])
+		head.append_array([matrix.x, matrix.y, matrix.z, matrix.w])
+	head.append_array([Vector4(camera.origin.x, camera.origin.y, camera.origin.z, 1.0), Vector4(_previous_camera.x, _previous_camera.y, _previous_camera.z, 1.0),
+		frame.sun_direction, frame.sun_color, frame.ambient])
 	var lights: PackedFloat32Array = frame.lights
 	var light_count := lights.size() / LIGHT_FLOATS
 	if _with_glows and frame.has("glows"):
@@ -1066,21 +1100,19 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 	var samples := maxi(int(frame.get("samples", 1)), 1)
 	# (the images' half floats lose the small steps of a very long average)
 	var history := maxi(int(frame.history), mini(int(frame.history) * samples, 256))
-	for value: int in [_frame_number * samples, size.x, size.y, flags, light_count, history, samples, int(frame.bounces)]:
-		data.encode_u32(at, value)
-		at += 4
-	at = _put4(data, at, frame.get("fog", Vector4.ZERO))
-	at = _put4(data, at, frame.get("tuning", Vector4(1.0, 0.0, 0.5, 1.0)))
-	at = _put4(data, at, frame.get("sky_top", Vector4.ZERO))
-	at = _put4(data, at, frame.get("sky_horizon", Vector4(0.0, 0.0, 0.0, 1.0)))
+	var numbers := PackedInt32Array([_frame_number * samples, size.x, size.y, flags, light_count, history, samples, int(frame.bounces)])
 	var limits: Vector4 = frame.get("limits", Vector4.ZERO)
 	limits.y = _scale
 	_update_sky(frame.get("sky_image"))
 	limits.z = float(frame.get("sky_strength", 1.0)) if _sky.is_valid() else 0.0
-	at = _put4(data, at, limits)
+	var tail := PackedVector4Array([frame.get("fog", Vector4.ZERO), frame.get("tuning", Vector4(1.0, 0.0, 0.5, 1.0)),
+		frame.get("sky_top", Vector4.ZERO), frame.get("sky_horizon", Vector4(0.0, 0.0, 0.0, 1.0)), limits])
 	var user: Array = frame.get("user", [])
-	for i in _user_vec4: at = _put4(data, at, user[i] if i < user.size() else Vector4.ZERO)
-	assert(at == _frame_bytes)
+	for i in _user_vec4: tail.append(user[i] if i < user.size() else Vector4.ZERO)
+	var data := head.to_byte_array()
+	data.append_array(numbers.to_byte_array())
+	data.append_array(tail.to_byte_array())
+	assert(data.size() == _frame_bytes)
 	_rd.buffer_update(_frame_buffer, 0, _frame_bytes, data)
 	_frame_data = data
 	_previous_view_projection = view_projection
@@ -1118,75 +1150,84 @@ func _update_sky(image: Image) -> void:
 	format.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 	_sky = _rd.texture_create(format, RDTextureView.new(), [picture.get_data()])
 
-func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictionary, size: Vector2i, moves: bool) -> void:
-	var albedo := RDUniform.new()
-	albedo.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-	albedo.binding = 5
-	albedo.add_id(_sampler)
-	albedo.add_id(_albedo)
+## The uniform sets of a frame: [trace's two, the smoothing's and the composite's
+## frame block, the composite's, each smoothing pass's]. Making them anew each
+## frame cost more than the rest of the recording.
+func _bindings(parity: int, key: Array, passes: int, textures: Array[RID]) -> Array[RID]:
+	var all := [parity, passes, _tlas, _sky] + key + textures
+	var kept: Array[RID] = _sets.get(all, [] as Array[RID])
+	var usable := not kept.is_empty()
+	for rid in kept: usable = usable and _rd.uniform_set_is_valid(rid)
+	if usable: return kept
+	if _sets.size() >= 8: _sets.clear()
+	var depth: RID = key[0]
+	var color: RID = key[2]
+	var was := str(1 - parity)
+	var now := str(parity)
 	var tlas := RDUniform.new()
 	tlas.uniform_type = RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE
 	tlas.binding = 1
 	tlas.add_id(_tlas)
-	var sheet := RDUniform.new()
-	sheet.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-	sheet.binding = 10
-	sheet.add_id(_sampler)
-	sheet.add_id(_sheets)
-	var frame_block := frame_uniform()
-	var common: Array[RDUniform] = [frame_block, tlas, _storage(2, _corners), _storage(3, _corner_uv), _storage(4, _slot_buffer), albedo, _storage(6, _light_buffer),
-		_storage(9, _glows), _sampled(7, _sky if _sky.is_valid() else _black, _smooth)]
-	if sheets > 0: common.append(sheet)
-	if _user_textures > 0:
-		var textures := RDUniform.new()
-		textures.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
-		textures.binding = 8
-		var given: Array = frame.get("textures", [])
-		for i in _user_textures:
-			var texture: Texture2D = given[i] if i < given.size() else null
-			var rid := RenderingServer.texture_get_rd_texture(texture.get_rid()) if texture != null else RID()
-			textures.add_id(_smooth)
-			textures.add_id(rid if rid.is_valid() else _black)
-		common.append(textures)
+	var frame_only: Array[RDUniform] = [frame_uniform()]
+	var common: Array[RDUniform] = [frame_only[0], tlas, _storage(2, _corners), _storage(3, _corner_uv), _storage(4, _slot_buffer), _sampled(5, _albedo, _sampler),
+		_storage(6, _light_buffer), _storage(9, _glows), _sampled(7, _sky if _sky.is_valid() else _black, _smooth)]
+	if sheets > 0: common.append(_sampled(10, _sheets, _sampler))
+	if not textures.is_empty():
+		var given := RDUniform.new()
+		given.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+		given.binding = 8
+		for rid in textures:
+			given.add_id(_smooth)
+			given.add_id(rid)
+		common.append(given)
+	var trace_set: Array[RDUniform] = [_sampled(0, depth, _nearest), _sampled(1, key[1], _nearest), _image(2, _images["light" + was]), _image(3, _images["guide" + was]),
+		_image(4, _images["light" + now]), _image(5, _images["guide" + now]), _image(6, _images.primary),
+		_image(7, _images["sun" + was]), _image(8, _images["sun" + now]), _image(9, color),
+		_image(10, _images["specular" + was]), _image(11, _images["specular" + now]), _image(12, _images.surface),
+		_sampled(13, key[3], _nearest), _image(14, _images["mark" + was]), _image(15, _images["mark" + now])]
+	var light: RID = _images["light" + now]
+	var smoothing: Array[RID] = []
+	for pass_index in passes:
+		var target: RID = _images["filter" + str(pass_index % 2)]
+		var filter_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, target), _image(3, _images["sun" + now]), _image(4, _images["mark" + now])]
+		smoothing.append(UniformSetCacheRD.get_cache(_filter_shader, 1, filter_set))
+		light = target
+	var composite_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, _images.surface), _image(3, color), _image(4, _images.primary), _image(5, _images["specular" + now])]
+	kept = [UniformSetCacheRD.get_cache(_trace_shader, 0, common), UniformSetCacheRD.get_cache(_trace_shader, 1, trace_set),
+		UniformSetCacheRD.get_cache(_filter_shader, 0, frame_only), UniformSetCacheRD.get_cache(_composite_shader, 0, frame_only), UniformSetCacheRD.get_cache(_composite_shader, 1, composite_set)]
+	kept.append_array(smoothing)
+	_sets[all] = kept
+	return kept
 
-	var depth := _sampled(0, buffers.get_depth_layer(0), _nearest)
-	var normal := _sampled(1, buffers.get_texture("forward_clustered", "normal_roughness"), _nearest)
-	var color := buffers.get_color_layer(0)
-	var now := ""
+func _trace(buffers: RenderSceneBuffersRD, scene: RenderSceneData, frame: Dictionary, size: Vector2i, moves: bool) -> void:
+	var textures: Array[RID] = []
+	var given: Array = frame.get("textures", []) if _user_textures > 0 else []
+	for i in _user_textures:
+		var texture: Texture2D = given[i] if i < given.size() else null
+		var rid := RenderingServer.texture_get_rd_texture(texture.get_rid()) if texture != null else RID()
+		textures.append(rid if rid.is_valid() else _black)
+	var depth := buffers.get_depth_layer(0)
+	var key := [depth, buffers.get_texture("forward_clustered", "normal_roughness"), buffers.get_color_layer(0), buffers.get_velocity_layer(0) if moves else depth]
+	var passes := int(frame.get("filter_passes", 4))
+	var sets: Array[RID] = []
 	for sample in maxi(int(frame.get("samples", 1)), 1):
 		if sample > 0: _next_sample()
-		var previous := _parity
-		var current := 1 - _parity
-		_parity = current
-		var was := str(previous)
-		now = str(current)
-		var trace_set: Array[RDUniform] = [depth, normal, _image(2, _images["light" + was]), _image(3, _images["guide" + was]),
-			_image(4, _images["light" + now]), _image(5, _images["guide" + now]), _image(6, _images.primary),
-			_image(7, _images["sun" + was]), _image(8, _images["sun" + now]), _image(9, color),
-			_image(10, _images["specular" + was]), _image(11, _images["specular" + now]), _image(12, _images.surface),
-			_sampled(13, buffers.get_velocity_layer(0) if moves else buffers.get_depth_layer(0), _nearest),
-			_image(14, _images["mark" + was]), _image(15, _images["mark" + now])]
+		_parity = 1 - _parity
+		sets = _bindings(_parity, key, passes, textures)
 		var rays := _rd.raytracing_list_begin()
 		_rd.raytracing_list_bind_raytracing_pipeline(rays, _trace_pipeline)
-		_rd.raytracing_list_bind_uniform_set(rays, UniformSetCacheRD.get_cache(_trace_shader, 0, common), 0)
-		_rd.raytracing_list_bind_uniform_set(rays, UniformSetCacheRD.get_cache(_trace_shader, 1, trace_set), 1)
+		_rd.raytracing_list_bind_uniform_set(rays, sets[0], 0)
+		_rd.raytracing_list_bind_uniform_set(rays, sets[1], 1)
 		_rd.raytracing_list_trace_rays(rays, 0, _sbt, size.x, size.y, 1)
 		_rd.raytracing_list_end()
 	_rd.capture_timestamp("PT traced")
 
 	if _denoiser != null and _denoiser.denoise(self, buffers, scene, size): return
-	var frame_only: Array[RDUniform] = [frame_block]
 	var cells := (size + Vector2i(_scale - 1, _scale - 1)) / _scale
-	var light: RID = _images["light" + now]
-	for pass_index in int(frame.get("filter_passes", 4)):
-		var target: RID = _images["filter" + str(pass_index % 2)]
-		var filter_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, target), _image(3, _images["sun" + now]), _image(4, _images["mark" + now])]
-		_compute(_filter_pipeline, UniformSetCacheRD.get_cache(_filter_shader, 0, frame_only), UniformSetCacheRD.get_cache(_filter_shader, 1, filter_set), cells,
-			[1 << pass_index, 1 if pass_index == 0 else 0, 0, 0])
-		light = target
+	for pass_index in passes:
+		_compute(_filter_pipeline, sets[2], sets[5 + pass_index], cells, [1 << pass_index, 1 if pass_index == 0 else 0, 0, 0])
 	_rd.capture_timestamp("PT smoothed")
-	var composite_set: Array[RDUniform] = [_image(0, light), _image(1, _images["guide" + now]), _image(2, _images.surface), _image(3, color), _image(4, _images.primary), _image(5, _images["specular" + now])]
-	_compute(_composite_pipeline, UniformSetCacheRD.get_cache(_composite_shader, 0, frame_only), UniformSetCacheRD.get_cache(_composite_shader, 1, composite_set), size)
+	_compute(_composite_pipeline, sets[3], sets[4], size)
 
 func _compute(pipeline: RID, set0: RID, set1: RID, size: Vector2i, push := []) -> void:
 	var list := _rd.compute_list_begin()
