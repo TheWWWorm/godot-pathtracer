@@ -70,6 +70,7 @@ The look is changed from outside, by the setup given to `Effect.new(setup)`:
 | `deform_vec4` | How many `vec4`s a surface the deform hook reads from `deforms[]` |
 | `open_flags` | Which surfaces (`SURFACE_*` bits) `pt_hook_open` may open |
 | `denoiser` | An object that smooths the picture in the addon's place |
+| `guides` | `true` to leave a denoiser that wants guides (DLSS Ray Reconstruction) the image `material`: roughness, metal, f0 and the reflection ray's length a pixel. With `view_flags` 1 and `filter_passes` 0 the light reaches the composite as traced |
 | `motion` | `false` to do without motion vectors |
 | `vertices`, `corners`, `objects`, `lights`, `layers`, `layer_size` | Budgets |
 | `glows` | `true` to light the scene from glowing surfaces (`frame.glows`). `pt_tracer.gd` asks for it itself |
@@ -95,6 +96,7 @@ A game defines a hook's macro, `PT_HOOK_` and its name, and its function:
 | `SHINE` | `vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state)` | Light on top, whatever the albedo (rim light) |
 | `HAZE` | `vec3 pt_hook_haze(vec3 eye, vec3 direction, float distance, inout uint state)` | Light scattered along the view ray |
 | `HISTORY` | `float pt_hook_history(PtSurface s, float history)` | How many frames of light a pixel may keep |
+| `GUIDES` | `vec4 pt_hook_guides(PtSurface s, vec4 material)` | What the image `material` tells of a surface (setup `guides`), for hooks that shade otherwise |
 | `FOG` (composite) | `vec3 pt_hook_fog(vec3 c, float distance)` | The fog in front of a pixel, traced or not |
 | `COMPOSITE` (composite) | `vec3 pt_hook_composite(PtPixel p)` | The final picture of a traced pixel |
 | `DEFORM` (deform) | `vec3 pt_hook_deform(vec3 p, vec2 uv, uint slot)` | Where a vertex is, in its mesh's own space |
