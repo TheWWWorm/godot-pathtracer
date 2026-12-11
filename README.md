@@ -30,7 +30,8 @@ macro and let the lab time both by turns:
 
 That is the benchmark: a street with hundreds of things and 48 lamps, at
 1920x1080. `--picture` also says whether the two look the same and which is the
-noisier. `-- --bench` just times it.
+noisier. `-- --bench` just times it. Run it twice: the first start of a changed
+shader is slower, as the driver goes on improving it for the next.
 
 Then put it in a game, and check the game before committing there:
 

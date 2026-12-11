@@ -512,16 +512,19 @@ layout(set = 1, binding = 15, r16f) uniform writeonly image2D mark_out;   // whi
 #define INDIRECT_CLAMP 1.5   // firefly clamp of one bounce path
 #endif
 #ifndef PT_KEPT_LIGHT
-#define PT_KEPT_LIGHT 1   // 0: bounces never take the light of what they find from the last frame
+#define PT_KEPT_LIGHT PT_PLAIN_LIGHT   // 1: bounces take the light of what they find from the last frame, where that shows it
 #endif
 #ifndef PT_LAMP_CELLS
-#define PT_LAMP_CELLS 1   // 0: every ray goes through all the lights
+#define PT_LAMP_CELLS PT_MANY_LIGHTS   // 0: every ray goes through all the lights
 #endif
 #ifndef PT_ONE_SHADOW
 #define PT_ONE_SHADOW 1   // 0: where a bounce lands, the sun and a lamp get a shadow ray each
 #endif
 #ifndef PT_KEPT_REFLECTIONS
 #define PT_KEPT_REFLECTIONS PT_KEPT_LIGHT   // the same of reflections
+#endif
+#ifndef PT_ONE_TRACE
+#define PT_ONE_TRACE 1   // 0: the sun picked as one of the lights is traced to from a place of its own
 #endif
 #ifndef PT_ROULETTE
 #define PT_ROULETTE 1
@@ -874,15 +877,19 @@ vec3 lit_by_one(vec3 p, vec3 n, uint mask, inout uint state, inout float level, 
 	float total = sun_weight, chosen_weight = sun_weight;
 	uint chosen = NO_LIGHT;
 	float pick = random(state);
+#if PT_LAMP_CELLS
 	uint words = (count + 31u) / 32u, cell = 0u;
-	bool few = PT_LAMP_CELLS == 0 || count <= PT_FEW_LAMPS;
+	bool few = count <= PT_FEW_LAMPS;
 	if (!few) {
 		uvec3 at = uvec3(clamp((p - lamp_low.xyz) * lamp_scale.xyz, vec3(0.0), vec3(lamp_size.xyz) - 1.0));
 		cell = (at.x + lamp_size.x * (at.y + lamp_size.y * at.z)) * words;
 	}
 	for (uint w = 0u; w < words; w++)
-	for (uint bits = few ? (w * 32u + 32u <= count ? ~0u : (1u << (count & 31u)) - 1u) : lamp_cells[cell + w]; bits != 0u; bits &= bits - 1u) {
+	for (uint bits = few ? (1u << count) - 1u : lamp_cells[cell + w]; bits != 0u; bits &= bits - 1u) {
 		uint i = w * 32u + uint(findLSB(bits));
+#else
+	for (uint i = 0u; i < count; i++) {
+#endif
 		// Out of reach: read no more of it than that takes.
 		vec4 place = lights[i * 4u], colour = lights[i * 4u + 1u];
 		vec3 to = place.xyz - p;
@@ -919,9 +926,13 @@ vec3 lit_by_one(vec3 p, vec3 n, uint mask, inout uint state, inout float level, 
 		else pick = (pick - share) / max(1.0 - share, 1e-6);
 	}
 	if (total <= 0.0 || chosen_weight <= 0.0) return vec3(0.0);
-	if (chosen == NO_LIGHT) return occluded(p, frame.sun_direction.xyz, 200.0, RAY_SUN) ? vec3(0.0) : sun * total / chosen_weight;
-	vec4 place = lights[chosen * 4u], colour = lights[chosen * 4u + 1u];
-	vec4 spot = lights[chosen * 4u + 2u], extra = lights[chosen * 4u + 3u];
+	bool by_sun = chosen == NO_LIGHT;
+#if PT_ONE_TRACE == 0
+	if (by_sun) return occluded(p, frame.sun_direction.xyz, 200.0, RAY_SUN) ? vec3(0.0) : sun * total / chosen_weight;
+#endif
+	uint record = by_sun ? 0u : chosen * 4u;
+	vec4 place = lights[record], colour = lights[record + 1u];
+	vec4 spot = lights[record + 2u], extra = lights[record + 3u];
 	// Towards a point of it, what arrives from there, and the shadow ray's
 	// length and mask. (One shadow ray for every kind of light, below: each
 	// place a shader traces from costs time, taken or not.)
@@ -929,7 +940,13 @@ vec3 lit_by_one(vec3 p, vec3 n, uint mask, inout uint state, inout float level, 
 	float n_dot_l, open;
 	uint shadow_mask = mask;
 	bool shines = false;
-	if (is_glow(spot)) {
+	if (PT_ONE_TRACE != 0 && by_sun) {
+		direction = frame.sun_direction.xyz;
+		n_dot_l = 1.0;
+		open = 200.0;
+		shadow_mask = RAY_SUN;
+		received = sun * total / chosen_weight;
+	} else if (is_glow(spot)) {
 		// A point of one of its triangles, picked by area.
 		uint first = slots[uint(spot.x)].geometry.x;
 		uint count = uint(spot.y);
@@ -992,6 +1009,7 @@ vec3 lit_by_one(vec3 p, vec3 n, uint mask, inout uint state, inout float level, 
 		shines = true;
 	}
 	if (shadow_mask != 0u && occluded(p, direction, open, shadow_mask)) return vec3(0.0);
+	if (by_sun) return received;
 	received = pt_hook_lamps(received * total / chosen_weight, total - sun_weight);
 	// The viewer's own omni lights light the hero but draw no highlight.
 	bool own_fill = extra.z < 0.0 && spot.w < -1.5;
@@ -1634,6 +1652,7 @@ void main() {
 			if (i == BOUNCES - 1) incoming += frame.ambient.rgb * frame.ambient.w * frame.tuning.x;
 			indirect += throughput * incoming;
 			// The darker what it has met, the sooner a path ends; those that go on stand for those that do not.
+			if (i == BOUNCES - 1) break;
 			float worth = max(throughput.r, max(throughput.g, throughput.b));
 #if PT_ROULETTE
 			if (random(state) >= worth) break;
@@ -1771,6 +1790,9 @@ layout(push_constant, std430) uniform Push {
 #ifndef PT_SEPARATE_SURFACES
 #define PT_SEPARATE_SURFACES 0   // 1: light is never smoothed from one object to another (flat cards that face alike)
 #endif
+#ifndef PT_NOISE_CROSS
+#define PT_NOISE_CROSS 1   // 0: the noise is averaged over the corners round a pixel too
+#endif
 #ifndef FILTER_STRENGTH
 #define FILTER_STRENGTH 3.0   // how many times the noise left a difference may be and still be blurred
 #endif
@@ -1839,6 +1861,7 @@ void main() {
 		// The noise at a pixel is itself noisy: average it over its neighbours.
 		for (int y = -1; y <= 1; y++) {
 			for (int x = -1; x <= 1; x++) {
+				if (PT_NOISE_CROSS != 0 && x != 0 && y != 0) continue;
 				ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
 				vec4 cq = imageLoad(source, q);
 				// What the pass before left, below 0 where there is nothing; first, none lie at no history.
@@ -2012,12 +2035,16 @@ vec3 pt_hook_composite(PtPixel p) {
 ## size of frame.user[], "user_textures" how many textures the game brings.
 static func sources(setup: Dictionary) -> Dictionary:
 	var head := "#version 460\n"
-	var defines := "#define PT_FEW_LAMPS %du\n#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_MOTION %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
-		FEW_LAMPS, int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), int(bool(setup.get("motion", true))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
+	# Hooks may make more or less of the light a surface shows than it passes on.
+	var hooks := String(setup.get("hooks", ""))
+	var plain := not ("PT_HOOK_LIGHTING" in hooks or "PT_HOOK_SHADE" in hooks or "PT_HOOK_HIT" in hooks)
+	var many := int(setup.get("lights", 160)) > 16
+	var defines := "#define PT_MANY_LIGHTS %d\n#define PT_PLAIN_LIGHT %d\n#define PT_FEW_LAMPS %du\n#define PT_SHEETS %d\n#define PT_GLOWS %d\n#define PT_MOTION %d\n#define PT_USER_VEC4 %d\n#define PT_USER_TEXTURES %d\n#define PT_DEFORM_VEC4 %d\n%s\n" % [
+		int(many), int(plain), FEW_LAMPS, int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), int(bool(setup.get("motion", true))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), setup.get("defines", "")]
 	var ray_head := head + "#extension GL_EXT_ray_tracing : require\n" + defines + FRAME + SCENE
 	var screen_head := head + defines + FRAME
 	return {"expand": head + defines + FRAME.replace("set = 0, binding = 0", "set = 1, binding = 0") + EXPAND.replace("//DEFORM", String(setup.get("deform", ""))),
 		"skin": SKIN, "lamps": LAMP_CELLS, "filter": screen_head + FILTER,
 		"composite": screen_head + COMPOSITE + String(setup.get("composite_hooks", "")) + "\n" + DEFAULT_COMPOSITE_HOOKS,
-		"raygen": ray_head + LIBRARY + String(setup.get("hooks", "")) + "\n" + DEFAULT_HOOKS + RAYGEN,
+		"raygen": ray_head + LIBRARY + hooks + "\n" + DEFAULT_HOOKS + RAYGEN,
 		"closest_hit": ray_head + CLOSEST_HIT, "miss": ray_head + MISS}
