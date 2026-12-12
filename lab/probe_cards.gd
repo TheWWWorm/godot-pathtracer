@@ -111,6 +111,7 @@ func _run() -> void:
 	material.uv1_offset.x = 0.75
 	tracer.update_cutout(twin)
 	_check(tracer._check_materials and tracer._scene.take_ops().is_empty(), "a shared mask requests a safe material refresh")
+	_blocker_changes()
 	_lighting(world)
 	tracer._effect = null
 	tracer.free()
@@ -146,3 +147,48 @@ func _lighting(world: Node3D) -> void:
 	_check(lamp.light_cull_mask == 3, "the lamp recovers its raster layer mask")
 	tracer._effect = null
 	tracer.free()
+
+func _blocker_changes() -> void:
+	var world := Node3D.new()
+	root.add_child(world)
+	var tracer := Tracer.new()
+	tracer._root = world
+	tracer._configure({"layers": 4, "layer_size": 64})
+	tracer._scanned = true
+	var atlas := _atlas()
+	var a := _card(world, atlas)
+	var b := _card(world, atlas)
+	b.mesh = a.mesh
+	b.material_override = a.material_override
+	b.position.x = 2.0
+	tracer._take(a)
+	tracer._take(b)
+	for i in Tracer.SETTLE + 1: tracer._snapshot()
+	var id: int = tracer._objects[a.get_instance_id()].surfaces[0][0]
+	tracer._on_node_removed(a)
+	a.free()
+	var packet := tracer._snapshot()
+	_check(packet[0] == [["stir", id]] and packet[2].groups.size() == 1, "removing one shared blocker stirs its surviving slot")
+	tracer._on_node_removed(b)
+	b.free()
+	_check(tracer._snapshot()[0] == [["free", id]], "the last blocker uses the existing free notification")
+	# The UV shortcut cannot reclassify a ray mask or retire a lamp.
+	var card := _card(world, atlas)
+	var material := card.material_override as StandardMaterial3D
+	tracer._take(card)
+	material.set_meta("pt_glass", 1.5)
+	tracer.update_cutout(card)
+	_check(tracer._check_materials and tracer._materials_changed(tracer._objects[card.get_instance_id()]), "glass transition requests a new ray mask")
+	tracer._drop(card.get_instance_id())
+	tracer._check_materials = false
+	material.remove_meta("pt_glass")
+	material.emission_enabled = true
+	material.emission = Color.WHITE
+	tracer._take(card)
+	_check(tracer._glow_count == 1, "emissive mask is registered as a light")
+	material.emission_enabled = false
+	tracer.update_cutout(card)
+	_check(tracer._check_materials and tracer._materials_changed(tracer._objects[card.get_instance_id()]), "turning off a cutout lamp schedules its removal")
+	tracer._effect = null
+	tracer.free()
+	world.free()

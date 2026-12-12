@@ -156,10 +156,14 @@ static func merge(arrays: Dictionary, places: Array[Transform3D]) -> Dictionary:
 	if arrays.has("colour"): result["colour"] = arrays.colour
 	return result
 
-func release(id: int) -> void:
+func release(id: int, removed_blocker := false) -> void:
 	if not _users.has(id): return
 	_users[id] -= 1
-	if _users[id] > 0: return
+	if _users[id] > 0:
+		# The slot remains live, so no free operation will mark the
+		# removed instance's old shadow for a shorter history.
+		if removed_blocker: stir(id)
+		return
 	_users.erase(id)
 	if _keys.has(id):
 		_ids.erase(_keys[id])

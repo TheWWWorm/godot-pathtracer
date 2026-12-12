@@ -215,10 +215,14 @@ func update_cutout(node: MeshInstance3D) -> void:
 		refresh_materials()
 		return
 	var surface: Array = tracked.surfaces[0]
-	if surface[3] != mask.get_instance_id():
+	# A record-only update cannot change ray masks or remove a glow.
+	if surface[3] != mask.get_instance_id() or surface[2] == Effect.RAY_GLASS or _glows.has(tracked.id):
 		refresh_materials()
 		return
 	var look := PtScene.look_of(mask)
+	if look.has("glass"):
+		refresh_materials()
+		return
 	var authored := PtScene.look_hash(look)
 	if surface[4] == authored: return
 	var uv_only := false
@@ -478,7 +482,9 @@ func _drop(id: int) -> void:
 	if object.rig != null:
 		object.rig.users -= 1
 		if object.rig.users == 0: _rigs.erase(object.rig.key)
-	for made: Array in object.surfaces: _scene.release(made[0])
+	for made: Array in object.surfaces:
+		var blocker: bool = made[2] == Effect.RAY_GEOMETRY or made[2] == Effect.RAY_PROXY
+		_scene.release(made[0], blocker and object.still >= 0)
 	if object.held: _changed_branches[object.branch] = true
 	var members: Dictionary = _branch_members[object.branch]
 	members.erase(object)
