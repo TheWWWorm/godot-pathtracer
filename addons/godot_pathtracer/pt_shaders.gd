@@ -46,6 +46,9 @@ layout(set = 0, binding = 0, std430) readonly buffer Frame {
 
 // The lighting may be traced at a fraction of the picture's resolution: one
 // pixel of each SCALE x SCALE cell is lit a frame, a different one each time.
+#ifndef PT_STABLE_CELLS
+#define PT_STABLE_CELLS 0
+#endif
 int pt_scale() { return max(int(frame.limits.y), 1); }
 ivec2 pt_trace_size() { return (ivec2(frame.info.yz) + pt_scale() - 1) / pt_scale(); }
 """
@@ -1642,8 +1645,14 @@ void main() {
 #endif
 	pt_pixel = pixel;
 	ivec2 cell = pixel / scale;
-	// The cell's pixel lit this frame: steps of 3, 5 or 7 visit all 4, 9 or 16.
 	ivec2 first = cell * scale;
+#if PT_STABLE_CELLS
+	// A rotating guide can alternate between unrelated surfaces at a
+	// silhouette, repeatedly invalidating the history of the entire cell.
+	// Keep the primary ray fixed. Secondary rays still vary each frame.
+	ivec2 offset = min(size - first, ivec2(scale)) / 2;
+#else
+	// The cell's pixel lit this frame: steps of 3, 5 or 7 visit all 4, 9 or 16.
 	int turn = int(frame.info.x * uint(scale * 2 - 1) % uint(scale * scale));
 	ivec2 offset = ivec2(turn % scale, turn / scale);
 	// Clamping would repeatedly light the final row or column. Five is
@@ -1653,6 +1662,7 @@ void main() {
 		turn = int(frame.info.x * 5u % uint(extent.x * extent.y));
 		offset = ivec2(turn % extent.x, turn / extent.x);
 	}
+#endif
 	bool lit = scale == 1 || pixel == first + offset;
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
 	float depth = texelFetch(depth_buffer, pixel, 0).r;
@@ -2406,11 +2416,19 @@ ShineFilter empty_shine() {
 	return ShineFilter(vec3(0.0), 0.0, vec3(0.0), 0.0, 0.0);
 }
 void add_shine(inout ShineFilter f, vec3 rgb, float w) {
+#if PT_STABLE_CELLS
+	// Filter HDR glints in a bounded domain. A bright tap must approach
+	// zero continuously as it leaves the footprint. Undo this mapping
+	// before the game's highlight rolloff or glass composite.
+	if (pt_scale() > 1) rgb /= 1.0 + dot(rgb, vec3(0.3, 0.6, 0.1));
+#endif
 	f.sum += rgb * w;
 	f.weight += w;
 #if PT_SPEC_OUTLIERS
 	float l = dot(rgb, vec3(0.3, 0.6, 0.1));
-	if (w > 0.035) {
+	// Reduced-resolution taps are already bounded above. Applying the
+	// discrete peak test there would make its footprint visible again.
+	if ((PT_STABLE_CELLS == 0 || pt_scale() == 1) && w > 0.035) {
 		f.next_peak = max(f.next_peak, min(l, f.peak));
 		if (l > f.peak) {
 			f.peak = l;
@@ -2424,10 +2442,25 @@ vec3 resolve_shine(ShineFilter f) {
 	float limit = 2.5 * f.next_peak + 0.018;
 	if (f.peak > limit) {
 		// Insufficient support at a silhouette: leave the single sample alone.
-		f.sum -= f.peak_rgb * ((1.0 - limit / f.peak) * smoothstep(1.0, 2.2, f.weight));
+		float support = smoothstep(1.0, 2.2, f.weight);
+		f.sum -= f.peak_rgb * ((1.0 - limit / f.peak) * support);
 	}
 #endif
-	return f.weight > 0.0 ? max(f.sum, vec3(0.0)) / f.weight : vec3(0.0);
+	vec3 rgb = f.weight > 0.0 ? max(f.sum, vec3(0.0)) / f.weight : vec3(0.0);
+#if PT_STABLE_CELLS
+	if (pt_scale() > 1) rgb /= max(1.0 - dot(rgb, vec3(0.3, 0.6, 0.1)), 1e-4);
+#endif
+	return rgb;
+}
+
+// Match the centre of reconstruction to the primary ray. Even-sized
+// cells use the pixel just to the right/below their geometric centre.
+vec2 lighting_at(ivec2 pixel, int scale) {
+#if PT_STABLE_CELLS
+	return (vec2(pixel) - float(scale / 2)) / float(scale);
+#else
+	return (vec2(pixel) + 0.5) / float(scale) - 0.5;
+#endif
 }
 
 // The default reflection blur visits the same nine cells as the diffuse
@@ -2442,7 +2475,7 @@ vec3 upsampled(ivec2 pixel, vec4 g, inout vec3 spec) {
 	ShineFilter shine = empty_shine();
 	int scale = pt_scale();
 	ivec2 size = pt_trace_size();
-	vec2 at = (vec2(pixel) + 0.5) / float(scale) - 0.5;
+	vec2 at = lighting_at(pixel, scale);
 	ivec2 base = pixel / scale;
 	vec3 sum = vec3(0.0), nearest = frame.ambient.rgb;   // (where no cell around saw a surface)
 	float total = 0.0, best = 1e9;
@@ -2458,7 +2491,16 @@ vec3 upsampled(ivec2 pixel, vec4 g, inout vec3 spec) {
 			float cosine = dot(gq.xyz, g.xyz);
 			float alignment = pow(max(cosine, 0.0), 16.0);
 			if (shared_blur() && (frame.info.w & 2u) == 0u) {
+#if PT_STABLE_CELLS
+				// Quadratic B-spline. Both value and slope vanish where a
+				// tap leaves the 3x3 neighbourhood, including at even scales.
+				vec2 outer = max(vec2(1.5) - away, vec2(0.0));
+				vec2 inner = max(vec2(0.5) - away, vec2(0.0));
+				vec2 kernel = 0.5 * outer * outer - 1.5 * inner * inner;
+				float sw = kernel.x * kernel.y * alignment * exp(-depth);
+#else
 				float sw = exp(-dot(away, away)) * (alignment * exp(-depth));
+#endif
 				add_shine(shine, imageLoad(specular, q).rgb, sw);
 			}
 			float unlike = depth + 4.0 * (1.0 - cosine);
@@ -2497,7 +2539,7 @@ void main() {
 		if (scale == 1 || !shared_blur()) {
 			ShineFilter shine = empty_shine();
 			ivec2 cell = pixel / scale;
-			vec2 at = (vec2(pixel) + 0.5) / float(scale) - 0.5;
+			vec2 at = lighting_at(pixel, scale);
 			for (int y = -SPEC_BLUR_Y; y <= SPEC_BLUR_Y; y++) {
 				for (int x = -SPEC_BLUR_X; x <= SPEC_BLUR_X; x++) {
 					ivec2 q = cell + ivec2(x, y);

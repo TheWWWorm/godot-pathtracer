@@ -129,13 +129,14 @@ func _check_cells() -> void:
 	var probe := CellProbe.new()
 	_tracer.resolution_scale = 4
 	_tracer.history = 1
-	if not await _trace(24, {"specular": false, "denoiser": probe, "hooks": """
+	var setup := {"specular": false, "denoiser": probe, "hooks": """
 #define PT_HOOK_SHADE
 bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light) {
 	light = vec3(vec2(PT_PIXEL), 0.0);
 	return true;
 }
-"""}): return
+"""}
+	if not await _trace(24, setup): return
 	for scale: int in [3, 2]:
 		_tracer.resolution_scale = scale
 		await _traced(18)
@@ -171,6 +172,32 @@ bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out ve
 		var edge := scale - 1
 		var expected := [scale * scale, scale * edge, edge * scale, edge * edge]
 		_result("1/%d visits every edge pixel once per cycle" % scale, visits == expected, str(visits))
+
+	# Stable lighting samples the centre of the actual footprint even at a
+	# partial edge. Exercise the normal specular composite on this path.
+	probe.frames.clear()
+	setup.defines = "#define PT_STABLE_CELLS 1"
+	setup.specular = true
+	_tracer.resolution_scale = 4
+	if not await _trace(8, setup): return
+	for scale: int in [3, 2]:
+		_tracer.resolution_scale = scale
+		await _traced(8)
+	_tracer.stop()
+	await _frames(2)
+	for scale: int in [4, 3, 2]:
+		var count := 0
+		var centred := true
+		for frame: Array in probe.frames:
+			if frame[1] != scale: continue
+			count += 1
+			var size: Vector2i = frame[0]
+			var last_cell := (size - Vector2i.ONE) / scale
+			for i in 4:
+				var start := (last_cell - Vector2i(1 - i % 2, 1 - i / 2)) * scale
+				var extent := (size - start).min(Vector2i.ONE * scale)
+				if frame[4][i] != start + extent / 2: centred = false
+		_result("1/%d keeps complete and partial cells centred" % scale, count >= 2 and centred)
 
 ## An empty stage to build on.
 func _clear(sun: float, ambient: Color) -> void:

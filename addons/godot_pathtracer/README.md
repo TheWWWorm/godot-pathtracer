@@ -179,6 +179,7 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
 | `PT_KEPT_LIGHT` | 1, or 0 with hooks `LIGHTING`, `SHADE` or `HIT` | 1: where a bounce or a reflection lands on something the last frame showed, it takes the light gathered there, for fewer rays. That light is what those hooks made of it, so try it where they add little of their own |
 | `PT_STOP_BLACK` | 0 | Set to 1 to keep emission and skip lighting when a secondary hit has zero remaining RGB weight. Useful when `HIT` converts unlit surfaces to pure emission. Skipped lamp hooks and random draws can affect custom hooks that rely on them. |
+| `PT_STABLE_CELLS` | 0 | 1 fixes the primary sample at each lighting cell's centre, including partial cells. Reduces flicker on thin reflective geometry at the cost of subsampling small details. Uses bounded HDR reflection filtering and quadratic reconstruction with the default reduced-resolution blur. Secondary rays still vary. |
 | `PT_SEPARATE_SURFACES` | 0 | 1 keeps light on matching slot and instance-byte pairs during reprojection, filtering, reflection blur and upsampling. Useful for adjacent flat cards. Instances sharing both values are treated as one surface. |
 | `PT_SOLID_SHADOWS` | 0 | 1: cutouts shade like solid surfaces. Faster where there are many |
 | `PT_MATCH_OPEN` | 0 | 1: what `pt_hook_open` opens is open to the camera too, where the raster cuts it away as well |
