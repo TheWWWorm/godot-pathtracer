@@ -33,6 +33,7 @@ extends RefCounted
 ## Origin: Demiurges' ELPathTracing, rewritten. Apache-2.0.
 
 const Effect := preload("pt_effect.gd")
+const Contract := preload("pt_contract.gd")
 
 var _effect: Effect
 var _ops := []
@@ -43,8 +44,8 @@ var _users := {}    # id -> users
 var _held := {}     # id -> [texture layers]
 var _shades := {}   # id -> the mean of its vertex colours (as stored), if it has any
 var _glowing := {}  # ids that give light
-var _layers := {}          # Texture2D -> [layer, has alpha]
-var _layer_textures := {}  # layer -> Texture2D
+var _layers := {}          # [texture, revision, on sheet] -> [layer, has alpha]
+var _layer_textures := {}  # layer -> key in _layers
 var _layer_users := {}     # layer -> users
 var _next_layer := 0
 var _free_layers: Array[int] = []
@@ -58,6 +59,8 @@ static var _arrays_cache := {}
 static var _arrays_sweep := 256   # how many meshes it may hold before the freed ones go
 static var _average_cache := {}
 static var _finish_cache := {}
+static var _texture_revisions := {}
+static var _texture_sweep := 256
 
 func _init(effect: Effect) -> void:
 	_effect = effect
@@ -170,7 +173,7 @@ func set_look(id: int, look: Dictionary) -> void:
 	if not _users.has(id): return
 	if look.get("gives_light", false) != _glowing.has(id): look = look.merged({"gives_light": _glowing.has(id)}, true)
 	var before: Array = _held.get(id, [])
-	var made := _material(look, _shades.get(id, Color.WHITE))
+	var made := _material(look, _shades.get(id, Color.WHITE), before)
 	_held[id] = made[1]
 	for layer: int in before: _release_layer(layer)
 	_ops.append(["material", id, made[0]])
@@ -183,41 +186,50 @@ func pose(id: int, positions: PackedVector3Array) -> void:
 ## each bones() call brings. False when the mesh surface holds no weights.
 func skin(id: int, mesh: Mesh, index: int, binds: int) -> bool:
 	var arrays := _arrays(mesh, index)
-	if not arrays.has("bones"): return false
+	if arrays.has("bones"):
+		# Pack once per mesh surface. Instances share weights, even when their
+		# skeletons move independently. Keep only the upload bytes in the cache.
+		arrays["skin"] = _pack_skin(arrays)
+		arrays.erase("bones")
+		arrays.erase("weights")
+	if not arrays.has("skin") or arrays.skin.is_empty(): return false
+	_ops.append(["skin", id, arrays.skin[0], arrays.skin[1], binds, arrays.skin[2]])
+	return true
+
+static func _pack_skin(arrays: Dictionary) -> Array:
 	var vertices: int = arrays.vertices
 	var bones: PackedInt32Array = arrays.bones
 	var weights: PackedFloat32Array = arrays.weights
-	if vertices == 0 or bones.size() < vertices * 4: return false
-	var stride := bones.size() / vertices
-	if stride > 4:
-		# Eight weights a vertex: the four heaviest (Godot sorts them so).
-		var four_bones := PackedInt32Array()
-		var four_weights := PackedFloat32Array()
-		for v in vertices:
-			four_bones.append_array(bones.slice(v * stride, v * stride + 4))
-			four_weights.append_array(weights.slice(v * stride, v * stride + 4))
-		bones = four_bones
-		weights = four_weights
-	_ops.append(["skin", id, bones.to_byte_array(), weights.to_byte_array(), binds])
-	return true
+	if vertices == 0 or weights.size() != bones.size(): return []
+	if bones.size() != vertices * 4 and bones.size() != vertices * 8: return []
+	# The token identifies this immutable version of one mesh surface.
+	# After mesh.changed, the next upload gets a different token.
+	return [bones.to_byte_array(), weights.to_byte_array(), RefCounted.new()]
 
 func bones(id: int, matrices: PackedByteArray) -> void:
 	_ops.append(["bones", id, matrices])
 
+## Blend shape positions in mesh space, before the bone matrices are applied.
+func skin_pose(id: int, positions: PackedVector3Array) -> void:
+	_ops.append(["skin_pose", id, positions.to_byte_array()])
+
 ## The matrices bones() takes, for a skinned MeshInstance3D drawn at its own
 ## global_transform (as Godot skins). `binds` from skin_binds.
 static func skin_matrices(skeleton: Skeleton3D, binds: Array) -> PackedByteArray:
-	var rows := PackedFloat32Array()
-	rows.resize(binds.size() * 12)
+	var rows := PackedVector4Array()
+	rows.resize(binds.size() * 3)
 	var at := 0
 	for bind: Array in binds:
 		var t: Transform3D = skeleton.get_bone_global_pose(bind[0]) * (bind[1] as Transform3D) if bind[0] >= 0 else Transform3D.IDENTITY
-		for axis in 3:
-			rows[at] = t.basis.x[axis]
-			rows[at + 1] = t.basis.y[axis]
-			rows[at + 2] = t.basis.z[axis]
-			rows[at + 3] = t.origin[axis]
-			at += 4
+		var b := t.basis
+		var o := t.origin
+		var x := b.x
+		var y := b.y
+		var z := b.z
+		rows[at] = Vector4(x.x, y.x, z.x, o.x)
+		rows[at + 1] = Vector4(x.y, y.y, z.y, o.y)
+		rows[at + 2] = Vector4(x.z, y.z, z.z, o.z)
+		at += 3
 	return rows.to_byte_array()
 
 ## [bone, bind pose] of every bind of a skinned mesh.
@@ -250,9 +262,14 @@ func _define(key: String, arrays: Dictionary, look: Dictionary, dynamic: bool) -
 	_held[id] = made[1]
 	if look.get("gives_light", false):
 		_glowing[id] = true
-		if not arrays.has("glow"): arrays["glow"] = glow_table(arrays)
-		var glow: Array = arrays.glow
-		_ops.append(["glow", id, glow[0], glow[1], glow[2]])
+		if dynamic:
+			# The current corners determine the light on the GPU. A table
+			# built from the rest pose would have the wrong probabilities.
+			_ops.append(["glow", id, PackedByteArray(), 0.0, AABB()])
+		else:
+			if not arrays.has("glow"): arrays["glow"] = glow_table(arrays)
+			var glow: Array = arrays.glow
+			_ops.append(["glow", id, glow[0], glow[1], glow[2]])
 	return id
 
 static func _arrays(mesh: Mesh, index: int) -> Dictionary:
@@ -358,16 +375,23 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 		"roughness": finish[0], "metallic": finish[1], "f0": 0.08 * float(finish[2]),
 		"uv_scale": Vector2(material.uv1_scale.x, material.uv1_scale.y), "uv_offset": Vector2(material.uv1_offset.x, material.uv1_offset.y),
 		"cull_back": material.cull_mode == BaseMaterial3D.CULL_BACK}
-	if material.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR: look["cutoff"] = material.alpha_scissor_threshold
+	if material.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR:
+		# Raster tests texture alpha * material alpha. Store the equivalent
+		# texture-only threshold, reserving 2 for a fully clipped surface.
+		var threshold := material.alpha_scissor_threshold
+		var opacity := material.albedo_color.a
+		if threshold > 0.0:
+			look["cutoff"] = 2.0 if opacity < threshold else threshold / opacity
 	if material.vertex_color_use_as_albedo: look["vertex_colours"] = 2 if material.vertex_color_is_srgb else 1
 	if not material.texture_repeat: look["flags"] = Effect.SURFACE_CLAMP_UV
 	if material.normal_enabled: look["normal_texture"] = material.normal_texture
 	var finished := finish_texture(material)
 	if finished != null: look["finish_texture"] = finished
-	if material.has_meta("pt_glass"):
-		# The contract draws it opaque and black; its own colour and alpha are here.
+	if Contract.is_glass(material):
+		# The first scan precedes the contract. Transparent refraction gets
+		# the same index here as when the contract tags it and draws it black.
 		var colour: Color = (material.get_meta("pt_glass_look", [material.albedo_color])[0] as Color).srgb_to_linear()
-		look["glass"] = float(material.get_meta("pt_glass"))
+		look["glass"] = float(material.get_meta("pt_glass", 1.5))
 		look["tint"] = Color.WHITE.lerp(colour, clampf(colour.a * 2.0, 0.0, 1.0))
 		look["texture"] = null
 		look.erase("cutoff")
@@ -382,7 +406,7 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 	return look
 
 ## [64-byte record, texture layers it holds].
-func _material(look: Dictionary, shade := Color.WHITE) -> Array:
+func _material(look: Dictionary, shade := Color.WHITE, before := []) -> Array:
 	var flags := int(look.get("flags", 0))
 	if look.get("emission_multiply", false): flags |= Effect.SURFACE_EMISSION_MULTIPLY
 	if look.get("cull_back", true): flags |= Effect.SURFACE_PRIMARY_CULL_BACK
@@ -394,7 +418,10 @@ func _material(look: Dictionary, shade := Color.WHITE) -> Array:
 	var held := []
 	var texture: Texture2D = look.get("texture")
 	var native: bool = look.get("native", false)
-	var albedo := _layer(texture, native)
+	var emission_texture: Texture2D = look.get("emission_texture")
+	var prepared: Image = look.get("_emission_image")
+	if prepared != null: look.erase("_emission_image")
+	var albedo := _layer(texture, native, before, prepared if texture == emission_texture else null)
 	if albedo[0] >= 0: held.append(albedo[0])
 	var tint: Color = look.get("tint", Color.WHITE)
 	var coloured := int(look.get("vertex_colours", 0))
@@ -403,14 +430,13 @@ func _material(look: Dictionary, shade := Color.WHITE) -> Array:
 		var flat := average(texture)
 		tint = Color(tint.r * flat.r, tint.g * flat.g, tint.b * flat.b)
 	var cutoff := float(look.get("cutoff", 0.0))
-	if cutoff > 0.0 and albedo[1]: flags |= Effect.SURFACE_ALPHA
+	if cutoff > 1.0 or (cutoff > 0.0 and albedo[1]): flags |= Effect.SURFACE_ALPHA
 	var emission: Color = look.get("emission", Color.BLACK)
-	var emission_texture: Texture2D = look.get("emission_texture")
 	var energy := float(look.get("emission_energy", 0.0))
 	var emission_layer := -1
 	if energy > 0.0 and (emission.r + emission.g + emission.b > 0.0 or emission_texture != null):
 		flags |= Effect.SURFACE_EMISSION
-		var glow := _layer(emission_texture, native)
+		var glow := _layer(emission_texture, native, before, prepared)
 		if glow[0] >= 0:
 			held.append(glow[0])
 			emission_layer = glow[0]
@@ -431,7 +457,7 @@ func _material(look: Dictionary, shade := Color.WHITE) -> Array:
 		if cutoff <= 1.0: flags |= Effect.SURFACE_THIN
 	var more := PackedInt32Array([-1, -1, 0, 0])
 	for i in 2:
-		var map := _layer(look.get(["finish_texture", "normal_texture"][i]))
+		var map := _layer(look.get(["finish_texture", "normal_texture"][i]), false, before)
 		if map[0] < 0: continue
 		held.append(map[0])
 		more[i] = map[0]
@@ -454,37 +480,47 @@ static func finish_texture(material: BaseMaterial3D) -> Texture2D:
 	var rough := material.roughness_texture
 	var metal := material.metallic_texture
 	if rough == null and metal == null: return null
-	var key := [rough, metal, material.roughness_texture_channel, material.metallic_texture_channel]
-	if _finish_cache.has(key): return _finish_cache[key]
-	var one := _channel(rough, material.roughness_texture_channel, Vector2i.ZERO)
+	var key := [rough.get_instance_id() if rough != null else 0, metal.get_instance_id() if metal != null else 0,
+		material.roughness_texture_channel, material.metallic_texture_channel]
+	var revision := _texture_revision(rough) + _texture_revision(metal)
+	if _finish_cache.has(key) and _finish_cache[key][0] == revision: return _finish_cache[key][1]
+	# Packed maps often supply both channels. Read and resize them once.
+	var one := _finish_image(rough, Vector2i.ZERO)
 	var size := one.get_size() if one != null else Vector2i.ZERO
-	var two := _channel(metal, material.metallic_texture_channel, size)
+	var two := one if rough == metal else _finish_image(metal, size)
 	if one == null and two == null: return null
 	if size == Vector2i.ZERO: size = two.get_size()
 	var bytes := PackedByteArray()
-	bytes.resize(size.x * size.y * 3)
-	var a := one.get_data() if one != null else PackedByteArray()
-	var b := two.get_data() if two != null else PackedByteArray()
-	for i in size.x * size.y:
-		bytes[i * 3 + 1] = 255 if a.is_empty() else a[i]
-		bytes[i * 3 + 2] = 255 if b.is_empty() else b[i]
+	if one == null or two == null:
+		# A missing map multiplies its material value by one. Fill the
+		# constant channel natively instead of visiting every texel twice.
+		var blank := Image.create(size.x, size.y, false, Image.FORMAT_RGB8)
+		blank.fill(Color.GREEN if one == null else Color.BLUE)
+		bytes = blank.get_data()
+	else:
+		bytes.resize(size.x * size.y * 3)
+	if one != null: _write_channel(bytes, 1, one, material.roughness_texture_channel)
+	if two != null: _write_channel(bytes, 2, two, material.metallic_texture_channel)
 	var result := ImageTexture.create_from_image(Image.create_from_data(size.x, size.y, false, Image.FORMAT_RGB8, bytes))
-	_finish_cache[key] = result
+	_finish_cache[key] = [revision, result]
 	return result
 
-## One channel of a texture as an 8-bit image.
-static func _channel(texture: Texture2D, channel: int, size: Vector2i) -> Image:
+static func _finish_image(texture: Texture2D, size: Vector2i) -> Image:
 	if texture == null: return null
 	var image := _plain(texture)
 	if image == null: return null
 	if size == Vector2i.ZERO: size = Vector2i(mini(image.get_width(), 256), mini(image.get_height(), 256))
 	image.resize(size.x, size.y, Image.INTERPOLATE_BILINEAR)
+	return image
+
+## Copy from RGBA8 straight into the chosen RGB8 channel.
+static func _write_channel(bytes: PackedByteArray, offset: int, image: Image, channel: int) -> void:
 	var data := image.get_data()
-	var bytes := PackedByteArray()
-	bytes.resize(size.x * size.y)
-	for i in bytes.size():
-		bytes[i] = (data[i * 4] + data[i * 4 + 1] + data[i * 4 + 2]) / 3 if channel == BaseMaterial3D.TEXTURE_CHANNEL_GRAYSCALE else data[i * 4 + channel]
-	return Image.create_from_data(size.x, size.y, false, Image.FORMAT_R8, bytes)
+	if channel == BaseMaterial3D.TEXTURE_CHANNEL_GRAYSCALE:
+		for i in bytes.size() / 3:
+			bytes[i * 3 + offset] = (data[i * 4] + data[i * 4 + 1] + data[i * 4 + 2]) / 3
+	else:
+		for i in bytes.size() / 3: bytes[i * 3 + offset] = data[i * 4 + channel]
 
 ## An environment's sky all round, for the frame's "sky_image"; null when it
 ## shows none. Slow (the GPU must finish it): call it when the sky changes.
@@ -507,33 +543,86 @@ static func sky_mean(image: Image) -> Color:
 
 # -- textures -------------------------------------------------------------------
 
+## Resources can change pixels without changing identity. Track edits without
+## holding their sources alive or reading unchanged textures back from the GPU.
+static func _texture_revision(texture: Texture2D) -> int:
+	if texture == null: return 0
+	var id := texture.get_instance_id()
+	if not _texture_revisions.has(id):
+		if _texture_revisions.size() >= _texture_sweep:
+			for known: int in _texture_revisions.keys():
+				if not is_instance_id_valid(known):
+					_texture_revisions.erase(known)
+					_average_cache.erase(known)
+			for key: Array in _finish_cache.keys():
+				if (key[0] and not _texture_revisions.has(key[0])) or (key[1] and not _texture_revisions.has(key[1])):
+					_finish_cache.erase(key)
+			_texture_sweep = maxi(256, _texture_revisions.size() * 2)
+		_texture_revisions[id] = 0
+		texture.changed.connect(_texture_changed.bind(id))
+	return _texture_revisions[id]
+
+static func _texture_changed(id: int) -> void:
+	_texture_revisions[id] += 1
+	_average_cache.erase(id)
+
+## For the standard collector's material refresh. Each revision only goes up.
+static func look_hash(look: Dictionary) -> int:
+	return look.hash() + _texture_revision(look.get("texture")) + _texture_revision(look.get("emission_texture")) \
+		+ _texture_revision(look.get("finish_texture")) + _texture_revision(look.get("normal_texture"))
+
+# At capacity a replacement can reuse its own old slots. Only surrender the
+# old references on a miss so unchanged maps need no new upload.
+func _recycle(before: Array, sheet: bool) -> void:
+	for i in range(before.size() - 1, -1, -1):
+		var layer: int = before[i]
+		if _sheet_codes.has(layer) != sheet: continue
+		before.remove_at(i)
+		_release_layer(layer)
+		if not _layer_users.has(layer): return
+
 ## The texture-array layer of a texture (uploaded on first use) and whether its
 ## alpha cuts: [layer (-1 none), alpha]. The caller holds one use of the layer.
-func _layer(texture: Texture2D, native := false) -> Array:
+func _layer(texture: Texture2D, native := false, before := [], prepared: Image = null) -> Array:
 	if texture == null: return [-1, false]
-	if _layers.has(texture):
-		var known: Array = _layers[texture]
+	# Only albedo and emission accept sheet codes. The same image used as
+	# a normal or finish map must still address an ordinary array layer.
+	var key := [texture, _texture_revision(texture), native and _effect.sheets > 0]
+	if key[2] and not _layers.has(key):
+		var fits := maxi(texture.get_width(), texture.get_height()) <= _effect.sheet_size
+		if fits and _free_sheets.is_empty() and _next_sheet >= _effect.sheets: _recycle(before, true)
+		key[2] = fits and (not _free_sheets.is_empty() or _next_sheet < _effect.sheets)
+	if _layers.has(key):
+		var known: Array = _layers[key]
 		if known[0] >= 0: _layer_users[known[0]] = int(_layer_users.get(known[0], 0)) + 1
 		return known
-	var image := _plain(texture)
-	if image == null: return [-1, false]
-	var alpha := image.detect_alpha() != Image.ALPHA_NONE
-	var layer := _sheet(image) if native else -1
-	if layer < 0:
-		if not _free_layers.is_empty(): layer = _free_layers.pop_back()
-		elif _next_layer < _effect.layers:
-			layer = _next_layer
-			_next_layer += 1
-		if layer < 0:
+	# Don't read back and scan a map that cannot be uploaded. Flat fallback
+	# colours use average()'s cache and have no alpha texture to test.
+	if not key[2] and _free_layers.is_empty() and _next_layer >= _effect.layers:
+		_recycle(before, false)
+		if _free_layers.is_empty():
 			if not _layers_warned:
 				_layers_warned = true
 				push_warning("Path tracing: more than %d textures; the rest are traced in their average colour" % _effect.layers)
-			return [-1, alpha]
+			return [-1, false]
+	var image := prepared if prepared != null else _plain(texture)
+	if image == null: return [-1, false]
+	var alpha := image.detect_alpha() != Image.ALPHA_NONE
+	var layer: int
+	if key[2]:
+		layer = _sheet(image)
+		# A texture may report a different size from its backing image.
+		if layer < 0: return _layer(texture, false, before, image)
+	else:
+		if not _free_layers.is_empty(): layer = _free_layers.pop_back()
+		else:
+			layer = _next_layer
+			_next_layer += 1
 		image.resize(_effect.layer_size, _effect.layer_size, Image.INTERPOLATE_NEAREST if _effect.nearest_texels else Image.INTERPOLATE_LANCZOS)
 		image.generate_mipmaps()
 		_effect.queue_layer(layer, image.get_data())
-	_layers[texture] = [layer, alpha]
-	_layer_textures[layer] = texture
+	_layers[key] = [layer, alpha]
+	_layer_textures[layer] = key
 	_layer_users[layer] = 1
 	return [layer, alpha]
 
@@ -573,17 +662,41 @@ static func _plain(texture: Texture2D) -> Image:
 	image.convert(Image.FORMAT_RGBA8)
 	return image
 
-## A texture's average colour in linear light.
-static func average(texture: Texture2D) -> Color:
-	if _average_cache.has(texture): return _average_cache[texture]
-	var result := Color.WHITE
+## Sample the base level in linear light. A bilinear resize to 1x1 only
+## sees the middle texels, which can miss a whole luminous border.
+## Reassign unused samples on narrow maps to the long axis. This visits
+## every texel up to 256 pixels and bounds the cost on larger textures.
+static func linear_mean(image: Image) -> Color:
+	if image.is_empty(): return Color.WHITE
+	var size := image.get_size()
+	var cols := mini(maxi(16, 256 / size.y), size.x)
+	var rows := mini(maxi(16, 256 / size.x), size.y)
+	var sum := Color(0, 0, 0, 0)
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 1234
+	for y in rows:
+		for x in cols:
+			# Jitter the grid so repeating tiles don't all get sampled at
+			# the same point. Use integer arithmetic to stay in bounds.
+			var bits := rng.randi()
+			var u := ((x * 256 + (bits & 255)) * size.x) / (cols * 256)
+			var v := ((y * 256 + ((bits >> 8) & 255)) * size.y) / (rows * 256)
+			sum += image.get_pixel(u, v).srgb_to_linear()
+	sum /= float(cols * rows)
+	sum.a = 1.0
+	return sum
+
+## A texture's average colour in linear light. During lamp selection keep
+## the first readback on the tracer's short-lived look until surface()
+## uploads it. The shared cache holds colours only.
+static func average(texture: Texture2D, lamp: Variant = null) -> Color:
+	var id := texture.get_instance_id()
+	if _average_cache.has(id): return _average_cache[id]
+	_texture_revision(texture)
 	var image := _plain(texture)
-	if image != null:
-		image.resize(16, 16, Image.INTERPOLATE_BILINEAR)
-		image.resize(1, 1, Image.INTERPOLATE_BILINEAR)
-		result = image.get_pixel(0, 0).srgb_to_linear()
-		result.a = 1.0
-	_average_cache[texture] = result
+	var result := linear_mean(image) if image != null else Color.WHITE
+	if lamp != null: lamp["_emission_image"] = image
+	_average_cache[id] = result
 	return result
 
 # -- lights ---------------------------------------------------------------------
@@ -591,7 +704,8 @@ static func average(texture: Texture2D) -> Color:
 ## An OmniLight3D or SpotLight3D as 16 floats (pt_shaders.gd, Lights).
 ##   colour     linear, times energy
 ##   extent     soft-shadow radius
-##   clearance  shadow rays stop this short of it; negative: the viewer's own
+##   clearance  shadow rays stop at a sphere around the centre with radius
+##              max(extent, abs(clearance)); negative: the viewer's own
 ##              light, which the viewer's own body does not block
 ##   specular   highlight strength; negative: its fixture is traced geometry
 ##              (no sphere in mirrors, no highlight)
@@ -613,5 +727,10 @@ static func rect_record(place: Transform3D, size: Vector2, radiance: Color, reac
 	var u := place.basis.x.normalized() * size.x * 0.5
 	var v := place.basis.y.normalized() * size.y * 0.5
 	var at := place.origin
-	return [at.x, at.y, at.z, 0.5 * minf(size.x, size.y), radiance.r, radiance.g, radiance.b, reach,
-		u.x, u.y, u.z, -3.0, v.x, v.y, v.z, specular]
+	# The sampler rejects lights behind the receiver plane using this
+	# radius. Enclose all four corners, including on a skewed basis.
+	var radius := sqrt(maxf((u + v).length_squared(), (u - v).length_squared()))
+	# The grid and candidate test measure from the centre. The tagged
+	# rectangle subtracts the radius for falloff at the sampled point.
+	return [at.x, at.y, at.z, radius, radiance.r, radiance.g, radiance.b, maxf(0.0, reach) + radius,
+		u.x, u.y, u.z, -3.25, v.x, v.y, v.z, specular]

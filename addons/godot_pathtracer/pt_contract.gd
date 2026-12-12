@@ -36,6 +36,8 @@ var _environment: Environment
 var _saved := {}
 var _lights := {}      # instance id -> Light3D
 var _materials := {}   # instance id -> WeakRef: those freed meanwhile need not stay for this
+var _geometry := {}    # geometry id -> material ids as registered, even if overrides change
+var _material_users := {}
 var _materials_sweep := 256
 
 func apply(environment: Environment) -> void:
@@ -71,22 +73,30 @@ func undo() -> void:
 		if is_instance_valid(light): _restore(light)
 	_lights.clear()
 	for held: WeakRef in _materials.values():
-		var base := held.get_ref() as BaseMaterial3D
-		if base != null and base.has_meta("pt_blended"): _unblend(base)
-		if base == null or not base.has_meta("pt_tagged"): continue
-		var finish: Array = base.get_meta("pt_tagged")
-		base.roughness = finish[0]
-		base.metallic = finish[1]
-		base.metallic_specular = finish[2]
-		base.remove_meta("pt_tagged")
-		if not base.has_meta("pt_glass_look"): continue
-		var glass: Array = base.get_meta("pt_glass_look")
-		base.albedo_color = glass[0]
-		base.transparency = glass[1]
-		base.refraction_enabled = glass[2]
-		if glass.size() > 3 and glass[3]: base.remove_meta("pt_glass")
-		base.remove_meta("pt_glass_look")
+		_restore_material(held)
 	_materials.clear()
+	_material_users.clear()
+	_geometry.clear()
+
+static func _restore_material(held: WeakRef) -> void:
+	var base := held.get_ref() as BaseMaterial3D
+	if base == null: return
+	if base.has_meta("pt_blended"): _unblend(base)
+	if not base.has_meta("pt_tagged"): return
+	var finish: Array = base.get_meta("pt_tagged")
+	# Restore only values still set by the contract. A game can edit
+	# a shared material before requesting a refresh.
+	if base.roughness == 0.0: base.roughness = finish[0]
+	if base.metallic == 0.0: base.metallic = finish[1]
+	if base.metallic_specular == 0.0: base.metallic_specular = finish[2]
+	base.remove_meta("pt_tagged")
+	if not base.has_meta("pt_glass_look"): return
+	var glass: Array = base.get_meta("pt_glass_look")
+	if base.albedo_color == Color.BLACK: base.albedo_color = glass[0]
+	if base.transparency == BaseMaterial3D.TRANSPARENCY_DISABLED: base.transparency = glass[1]
+	if not base.refraction_enabled: base.refraction_enabled = glass[2]
+	if glass.size() > 3 and glass[3] and base.get_meta("pt_glass", -1.0) == 1.5: base.remove_meta("pt_glass")
+	base.remove_meta("pt_glass_look")
 
 ## The ambient light as authored (linear), as Godot would work it out. sky_mean:
 ## the mean radiance of the environment's sky, where that gives the ambient
@@ -120,6 +130,10 @@ func add_light(light: Light3D) -> void:
 	light.shadow_enabled = false
 	_lights[light.get_instance_id()] = light
 
+## A lamp can leave the traced subtree while the contract remains active.
+func remove_light(light: Light3D) -> void:
+	if _lights.erase(light.get_instance_id()): _restore(light)
+
 static func _restore(light: Light3D) -> void:
 	if not light.has_meta("pt_saved"): return
 	var saved: Array = light.get_meta("pt_saved")
@@ -133,15 +147,30 @@ func add_tree(node: Node) -> void:
 	for child in node.get_children(): add_tree(child)
 
 func add_geometry(node: GeometryInstance3D) -> void:
-	add_material(node.material_override)
+	if not applied: return
+	var id := node.get_instance_id()
+	_register(node.material_override, id)
 	var mesh: Mesh = null
 	if node is MeshInstance3D: mesh = (node as MeshInstance3D).mesh
 	elif node is CPUParticles3D: mesh = (node as CPUParticles3D).mesh
 	elif node is MultiMeshInstance3D and (node as MultiMeshInstance3D).multimesh != null: mesh = (node as MultiMeshInstance3D).multimesh.mesh
 	if mesh == null: return
 	for i in mesh.get_surface_count():
-		add_material(mesh.surface_get_material(i))
-		if node is MeshInstance3D: add_material((node as MeshInstance3D).get_surface_override_material(i))
+		_register(mesh.surface_get_material(i), id)
+		if node is MeshInstance3D: _register((node as MeshInstance3D).get_surface_override_material(i), id)
+
+## A shared material stays tagged until its last traced owner leaves.
+func remove_geometry(node: GeometryInstance3D) -> void:
+	var id := node.get_instance_id()
+	if not _geometry.has(id): return
+	for material: int in _geometry[id]:
+		if not _material_users.has(material): continue
+		_material_users[material] -= 1
+		if _material_users[material] > 0: continue
+		_restore_material(_materials[material])
+		_materials.erase(material)
+		_material_users.erase(material)
+	_geometry.erase(id)
 
 ## Whether a material is drawn as glass.
 static func is_glass(base: BaseMaterial3D) -> bool:
@@ -149,8 +178,23 @@ static func is_glass(base: BaseMaterial3D) -> bool:
 
 ## Lit opaque, cutout or glass StandardMaterial3Ds only.
 func add_material(material: Material) -> void:
+	_register(material, 0)   # explicitly registered materials stay until undo()
+
+func _register(material: Material, owner: int) -> void:
 	var base := material as BaseMaterial3D
-	if not applied or base == null or _materials.has(base.get_instance_id()): return
+	if not applied or base == null: return
+	var id := base.get_instance_id()
+	if not _materials.has(id):
+		_tag(base)
+		if not _materials.has(id): return
+	if owner != 0:
+		if not _geometry.has(owner): _geometry[owner] = []
+		var ids: Array = _geometry[owner]
+		if ids.has(id): return
+		ids.append(id)
+	_material_users[id] = int(_material_users.get(id, 0)) + 1
+
+func _tag(base: BaseMaterial3D) -> void:
 	if base.has_meta("pt_tagged") or base.has_meta("pt_blended"):
 		_hold(base)   # a duplicate of one of ours, or left so by one that is gone
 		return
@@ -190,6 +234,8 @@ static func _unblend(base: BaseMaterial3D) -> void:
 func _hold(base: BaseMaterial3D) -> void:
 	if _materials.size() >= _materials_sweep:
 		for id: int in _materials.keys():
-			if (_materials[id] as WeakRef).get_ref() == null: _materials.erase(id)
+			if (_materials[id] as WeakRef).get_ref() == null:
+				_materials.erase(id)
+				_material_users.erase(id)
 		_materials_sweep = maxi(256, _materials.size() * 2)
 	_materials[base.get_instance_id()] = weakref(base)

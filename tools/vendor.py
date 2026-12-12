@@ -13,10 +13,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADDON = ROOT / "addons" / "godot_pathtracer"
 
 
-def digest(folder):
+def digest(folder, *, legacy_windows=False):
     """One hash of every file but VERSION and Godot's own .uid files, whatever its line endings."""
     total = hashlib.sha256()
-    for path in sorted(folder.rglob("*")):
+    # WindowsPath sorts without regard to case. Use the same order everywhere,
+    # but still recognise copies made by the old Windows tool.
+    order = pathlib.PureWindowsPath if legacy_windows else pathlib.PurePosixPath
+    for path in sorted(folder.rglob("*"), key=lambda p: order(p.relative_to(folder))):
         if path.is_file() and path.name != "VERSION" and path.suffix != ".uid":
             total.update(path.relative_to(folder).as_posix().encode())
             total.update(path.read_bytes().replace(b"\r\n", b"\n"))
@@ -37,7 +40,8 @@ def main():
     if target.exists() and "--force" not in sys.argv:
         version = target / "VERSION"
         recorded = version.read_text().split() if version.is_file() else []
-        if digest(target) not in recorded and digest(target) != digest(ADDON):
+        current = digest(target)
+        if current not in recorded and current != digest(ADDON) and digest(target, legacy_windows=True) not in recorded:
             sys.exit(f"{target} was edited there: bring that change here first, or pass --force to lose it")
     if target.exists():
         shutil.rmtree(target)

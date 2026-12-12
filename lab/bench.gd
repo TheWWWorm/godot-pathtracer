@@ -10,6 +10,11 @@ extends "res://lab/lab.gd"
 ##       #if and #endif
 ##   --size=2560x1440 other than 1920x1080; --turns=3 repeats it all; --picture saves pictures
 ##       and says how far the one with the macros is from the one without
+##   --scale=2 traces one lighting sample per 2x2 cell (1 to 4)
+##   --pan moves the camera sideways while tracking the centre of each view
+##   --short-history forces the first-pass spatial noise estimate on every surface
+##   --moving-lamps uses a 16-light budget and moves the lamps along the street
+##   --fullbright makes objects above the pavement emit their own colour on secondary hits
 ## Nothing else should be using the graphics card.
 
 const THINGS := 260
@@ -25,6 +30,11 @@ var _homes: Array[Vector3] = []
 var _lamps: Array[OmniLight3D] = []
 var _clock := 0.0
 var _still := false
+var _benchmarking := false
+var _pan := false
+var _moving_lamps := false
+var _view := ""
+var _failure := ""
 
 func _ready() -> void:
 	super()
@@ -35,30 +45,42 @@ func _run_ab() -> void:
 
 func _process(delta: float) -> void:
 	if _still: return
-	_clock += delta
+	_clock += 1.0 / 60.0 if _benchmarking else delta
 	_place()
 
 func _place() -> void:
+	if _pan and not _view.is_empty():
+		_camera.position = VIEWS[_view][0] + Vector3.RIGHT * (3.0 * sin(_clock * PI / 4.0))
+		_camera.look_at(VIEWS[_view][1])
 	# Every fourth lamp flickers, as a fire does.
 	for i in range(0, _lamps.size(), 4): _lamps[i].light_energy = 1.5 + 0.1 * sin(_clock * 9.0 + i)
+	if _moving_lamps:
+		for i in _lamps.size():
+			_lamps[i].position.z = -25.2 + (i / 2) * 7.2 + 2.0 * sin(_clock * 1.5 + i)
 	for i in _movers.size():
 		_movers[i].position = _homes[i] + Vector3(sin(_clock * 0.9 + i), 0, cos(_clock * 0.7 + i * 2.0)) * 1.5
 		_movers[i].rotation.y = _clock + i
 
 func _run(variants: Array) -> void:
+	_benchmarking = true
 	var size := Vector2i(1920, 1080)
 	var turns := 2
 	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--scale="): _tracer.resolution_scale = clampi(int(arg.get_slice("=", 1)), 1, 4)
 		if arg.begins_with("--size="): size = Vector2i(int(arg.get_slice("=", 1).get_slice("x", 0)), int(arg.get_slice("=", 1).get_slice("x", 1)))
 		elif arg.begins_with("--turns="): turns = int(arg.get_slice("=", 1))
 	var pictures := "--picture" in OS.get_cmdline_user_args()
+	_pan = "--pan" in OS.get_cmdline_user_args()
+	_tracer.failed.connect(func(reason: String) -> void: _failure = reason)
+	if "--short-history" in OS.get_cmdline_user_args(): _tracer.history = 1
 	Engine.max_fps = 0
 	get_window().content_scale_mode = Window.CONTENT_SCALE_MODE_DISABLED
 	get_window().size = size
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	await _frames(30)
-	print("BENCH %s, %s" % [RenderingServer.get_video_adapter_name(), get_viewport().get_visible_rect().size])
+	print("BENCH %s, %s, 1/%d resolution" % [RenderingServer.get_video_adapter_name(), get_viewport().get_visible_rect().size, _tracer.resolution_scale])
 	for view: String in VIEWS:
+		_view = view
 		_camera.position = VIEWS[view][0]
 		_camera.look_at(VIEWS[view][1])
 		var all := []      # by variant: label -> the milliseconds of every frame
@@ -66,19 +88,37 @@ func _run(variants: Array) -> void:
 		for variant in variants: all.append({})
 		for turn in turns * variants.size():
 			var which := turn % variants.size()
-			_tracer.start(self, _camera, _environment, _sun, {"defines": _macros(variants[which]), "lights": 96})
+			var setup := {"defines": _macros(variants[which]), "lights": 16 if _moving_lamps else 96}
+			if "--fullbright" in OS.get_cmdline_user_args():
+				setup.hooks = """
+#define PT_HOOK_HIT
+void pt_hook_hit(inout PtHit h) {
+	if (h.position.y > 0.1) {
+		h.emission = h.albedo;
+		h.albedo = vec3(0.0);
+	}
+}
+"""
+			_tracer.start(self, _camera, _environment, _sun, setup)
 			if not await _begun():
 				_finish()
 				return
+			# Replay identical lamp flicker and geometry on each turn, even
+			# when compilation or rendering takes longer for one variant.
+			_clock = 0.0
+			_place()
+			_tracer.reset_history()
 			await _frames(WARM)
 			await _gather(all[which])
+			if _moving_lamps and turn < variants.size():
+				await _check_moving_lamps("PT_LAMP_CELLS" in variants[which])
 			if pictures and turn < variants.size():
 				# Everything where it always is.
 				_still = true
 				_clock = 4.0
 				_place()
 				await _frames(60)
-				shots.append(await _converged("bench_%s_%d" % [view, which]))
+				shots.append(await _converged("bench_%s_%d" % [view, which], _tracer.resolution_scale))
 				shots[-1].save_png(OUT.path_join("bench_%s_%d.png" % [view, which]))
 				# The noise: how far a few frames come from that, as they are and smoothed.
 				var passes := _tracer.filter_passes
@@ -99,11 +139,26 @@ func _run(variants: Array) -> void:
 			for label: String in all[which]:
 				var times: Array = all[which][label]
 				times.sort()
-				text += "  %s %.2f (%.2f)" % [label, times[times.size() / 4], times[0]]
-			print("MEASURE %s%s, ms at the first quarter (and least):%s" % [view, "" if which == 0 else " with " + String(variants[which]), text])
+				text += "  %s %.4f (%.4f)" % [label, times[times.size() / 4], times[0]]
+			print("MEASURE %s%s%s, ms at the first quarter (and least):%s" % [view, " panning" if _pan else "", "" if which == 0 else " with " + String(variants[which]), text])
 		for which in range(1, shots.size()):
 			print("MEASURE %s with %s: the pictures differ by %.2f of 255, brightness %.2f and %.2f" % [view, variants[which], _difference(shots[0], shots[which]), _brightness(shots[0]), _brightness(shots[which])])
 	_finish()
+
+# Check outside the timed interval. Some drivers group the lamp sort
+# with scene construction and report zero for the first timestamp.
+func _check_moving_lamps(grid: bool) -> void:
+	var effect := _tracer._effect
+	var samples := []
+	for i in 2:
+		RenderingServer.call_on_render_thread(func() -> void:
+			samples.append([effect._light_count, effect._lamp_sorts, effect._lights_sent.decode_float(8)])
+		)
+		await _frames(3)
+	var changed: bool = samples[0][2] != samples[1][2]
+	var sorted: bool = samples[0][1] < samples[1][1] if grid else samples[1][1] == 0
+	_result("16 moving lamps with grid updates" if grid else "16 moving lamps without grid updates",
+		samples[0][0] == 16 and samples[1][0] == 16 and changed and sorted)
 
 static func _macros(of: String) -> String:
 	return "" if of == "" else "#define " + of.replace(":", " ").replace(",", "\n#define ")
@@ -119,6 +174,9 @@ func _begun() -> bool:
 	var until := Time.get_ticks_msec() + 120000
 	while Time.get_ticks_msec() < until:
 		await get_tree().process_frame
+		if not _failure.is_empty():
+			_result("benchmark starts tracing", false, _failure)
+			return false
 		if int(_tracer.stats().get("traced_frames", 0)) > 5: return true
 	_result("frames are traced", false)
 	return false
@@ -204,7 +262,8 @@ func _build() -> void:
 	for i in PLANTS:
 		var place := Vector3(dice.randf_range(4.0, 10.0) * (-1.0 if i % 2 == 0 else 1.0), 0.8, dice.randf_range(-28, 28))
 		for turn in 3: _add_mesh(card, leafy, place, Vector3(0, turn * 60.0 + i, 0))
-	for i in LAMPS:
+	_moving_lamps = "--moving-lamps" in OS.get_cmdline_user_args()
+	for i in (16 if _moving_lamps else LAMPS):
 		var lamp := OmniLight3D.new()
 		lamp.position = Vector3(3.4 * (-1.0 if i % 2 == 0 else 1.0), 2.6, -28.0 + (i / 2) * 2.4)
 		lamp.light_color = Color.from_hsv(dice.randf_range(0.02, 0.14), 0.6, 1.0) if i % 4 else Color.from_hsv(dice.randf(), 0.7, 1.0)

@@ -8,7 +8,8 @@ extends Node
 ##
 ## Skinned meshes are skinned on the GPU; blend shapes are baked on the CPU when
 ## they change (slow for large meshes). A material's look is read when its mesh
-## enters the tree. A node with meta "pt_skip" (or under one) keeps its raster light.
+## enters the tree and when this camera resumes. Call refresh_materials() after
+## changing looks in play. A node under "pt_skip" keeps its raster light.
 ## A game with its own materials or rules writes its own gatherer on
 ## pt_effect.gd and pt_scene.gd instead; this one is the example.
 
@@ -53,24 +54,62 @@ var quality := ""
 
 var _root: Node3D
 var _camera: Camera3D
+var _attachment := preload("pt_compositor.gd").new()
 var _environment: Environment
 var _sun: DirectionalLight3D
 var _effect: Effect
 var _scene: PtScene
 var _contract := Contract.new()
-var _objects := {}   # instance id -> {node, surfaces, transform, still, static, skeleton, binds, morphs}
+
+# Separate body, clothing and equipment meshes often use the same palette.
+class RigPose:
+	var skeleton: Skeleton3D
+	var binds: Array
+	var key: Array
+	var users := 0
+	var snapshot := -1
+	var matrices: PackedByteArray
+
+# The hot path reads these fields for every mesh, even when nothing moves.
+class TrackedMesh:
+	var id: int
+	var node: MeshInstance3D
+	var mesh_id: int
+	var surfaces: Array
+	var shadow_mode: GeometryInstance3D.ShadowCastingSetting
+	var branch: int
+	var transform := Transform3D.IDENTITY
+	var still := 0
+	var held := false
+	var animated := false
+	var rig: RigPose
+	var skinned: PackedInt64Array
+	var pose: PackedByteArray
+	var morphs: Variant
+
+var _objects := {}   # instance id -> TrackedMesh
+var _rigs := {}      # [skeleton id, immutable resolved binds] -> RigPose
+var _snapshot_number := 0
+var _object_list := []   # _objects.values(), in submission order
 var _lights := {}    # instance id -> Light3D
+var _lamps: Array[Light3D] = []   # local lights in submission order
+var _lamps_changed := true
 var _scanned := false
+var _check_materials := false
 var _waiting := []   # MeshInstance3Ds not looked at yet
 # Objects holding still, by the child of the root they are under: the GPU side
 # describes a branch again only when something in it starts or stops moving.
 var _branches := {}   # branch id -> [branch id, version, instances]
+var _branch_members := {}   # branch id -> ordered set of TrackedMesh, including movers
+var _groups := []     # _branches.values(), shared until the next change
 var _changed_branches := {}
 var _held_list := 0
 var _light_seen := []
 var _sky_image: Image
 var _sky_mean: Variant = null
 var _glows := {}   # object id -> [[surface id, radiance, reach]]
+var _glow_capacity := 0
+var _glow_count := 0
 
 func _init() -> void:
 	process_priority = 1000
@@ -89,40 +128,57 @@ func start(root: Node3D, camera: Camera3D, environment: Environment, sun: Direct
 	_camera = camera
 	_environment = environment
 	_sun = sun
-	_effect = Effect.new({"glows": glowing_lights}.merged(setup, true))
-	_scene = PtScene.new(_effect)
+	_configure(setup)
 	_effect.prepare_soon()
-	var compositor := camera.compositor
-	if compositor == null:
-		compositor = Compositor.new()
-		camera.compositor = compositor
-	var effects := compositor.compositor_effects
-	effects.append(_effect)
-	compositor.compositor_effects = effects
 	get_tree().node_added.connect(_on_node_added)
 	get_tree().node_removed.connect(_on_node_removed)
 	return ""
+
+func _configure(setup: Dictionary) -> void:
+	var options := {"glows": glowing_lights}.merged(setup, true)
+	# look_of uses mesh UVs and _frame submits no rectangle lights. Leave
+	# these paths available to custom collectors and explicit overrides.
+	options["defines"] = String(options.get("defines", "")) + """
+#ifndef PT_WORLD_UV
+#define PT_WORLD_UV 0
+#endif
+#ifndef PT_RECTS
+#define PT_RECTS 0
+#endif
+"""
+	_effect = Effect.new(options)
+	# Each glow needs a light record and a transform. Without both, the
+	# surface must keep emitting on ordinary diffuse bounces instead.
+	_glow_capacity = _effect.light_limit / 2 if options.glows else 0
+	_scene = PtScene.new(_effect)
 
 func stop() -> void:
 	if _effect == null: return
 	get_tree().node_added.disconnect(_on_node_added)
 	get_tree().node_removed.disconnect(_on_node_removed)
 	_contract.undo()
-	if is_instance_valid(_camera) and _camera.compositor != null:
-		var effects := _camera.compositor.compositor_effects
-		effects.erase(_effect)
-		_camera.compositor.compositor_effects = effects
+	_attachment.detach()
 	_effect.release()
 	_effect = null
 	_scene = null
 	_objects.clear()
+	_rigs.clear()
+	_object_list = []
 	_glows.clear()
+	_glow_count = 0
 	_lights.clear()
+	_lamps.clear()
+	_lamps_changed = true
 	_scanned = false
+	_check_materials = false
 	_waiting.clear()
 	_branches.clear()
+	_branch_members.clear()
+	_groups = []
 	_changed_branches.clear()
 	_light_seen = []
+	_sky_image = null
+	_sky_mean = null
 
 func _exit_tree() -> void:
 	stop()
@@ -130,6 +186,11 @@ func _exit_tree() -> void:
 ## The sky changed: look at it again.
 func refresh_sky() -> void:
 	if is_tracing(): _see_sky()
+
+## Recheck active materials next frame. Godot does not signal changes to
+## instance and surface overrides, so this is explicit while tracing.
+func refresh_materials() -> void:
+	if _scanned: _check_materials = true
 
 func _see_sky() -> void:
 	_sky_image = PtScene.sky_image(_environment)
@@ -148,7 +209,7 @@ func stats() -> Dictionary:
 	var result := _effect.limits()
 	var held := 0
 	for branch: Array in _branches.values(): held += (branch[2] as Array).size()
-	result.merge({"traced_frames": _effect.traced_frames(), "objects": _objects.size(), "held": held, "branches": _branches.size(),
+	result.merge({"objects": _objects.size(), "held": held, "branches": _branches.size(),
 		"waiting": _waiting.size(), "lights": _lights.size(), "layers": _scene.layer_count()})
 	return result
 
@@ -170,7 +231,19 @@ func _process(_delta: float) -> void:
 		if _contract.applied:
 			_contract.undo()
 			_effect.enabled = false
+			_check_materials = true
+		_attachment.detach()
 		return
+	_attachment.attach(_camera, _effect)
+	if _check_materials:
+		_contract.undo()
+		_effect.enabled = false
+		_waiting.clear()
+		# Release all changed users before reacquiring any shared surface.
+		for id: int in _objects.keys():
+			if _materials_changed(_objects[id]): _drop(id)
+		_scanned = false
+		_check_materials = false
 	if not _scanned:
 		_scanned = true
 		_scan(_root)
@@ -180,7 +253,7 @@ func _process(_delta: float) -> void:
 		if not sky is Color: _see_sky()
 		# What blends is lit by the raster still: by about as much as falls on it.
 		var light := _contract.saved_ambient(_environment, _sky_mean) if _environment != null else Color.BLACK
-		if is_instance_valid(_sun) and _sun.is_visible_in_tree(): light += _sun.light_color.srgb_to_linear() * _sun.light_energy * 0.5
+		if _sun_on(): light += _sun.light_color.srgb_to_linear() * _sun.light_energy * 0.5
 		_contract.blended_light = light
 		_contract.apply(_environment)
 		_contract.add_tree(_root)
@@ -194,8 +267,13 @@ func _process(_delta: float) -> void:
 		_effect.queue_reset(false)
 		_scene.clear()
 		_objects.clear()
+		_rigs.clear()
+		_object_list = []
 		_glows.clear()
+		_glow_count = 0
 		_branches.clear()
+		_branch_members.clear()
+		_groups = []
 		_changed_branches.clear()
 		_held_list += 1
 		_scan(_root)
@@ -205,22 +283,29 @@ func _process(_delta: float) -> void:
 # -- tracking -------------------------------------------------------------------
 
 func _on_node_added(node: Node) -> void:
-	if _scanned and is_instance_valid(_root) and _root.is_ancestor_of(node): _add.call_deferred(node)
+	if _scanned and is_instance_valid(_root) and _root.is_ancestor_of(node): _add.call_deferred(node, true)
 
 func _on_node_removed(node: Node) -> void:
 	var id := node.get_instance_id()
-	_lights.erase(id)
+	# The supplied sun is tracked even outside the traced tree.
+	if _lights.erase(id):
+		_lamps_changed = true
+		if node != _sun: _contract.remove_light(node)
+	if node is GeometryInstance3D: _contract.remove_geometry(node)
 	if _objects.has(id): _drop(id)
 
 func _scan(node: Node) -> void:
 	_add(node)
 	for child in node.get_children(): _scan(child)
 
-func _add(node: Variant) -> void:
+func _add(node: Variant, deferred := false) -> void:
 	if not is_instance_valid(node) or not (node as Node).is_inside_tree() or _effect == null: return
+	# A node can have moved to another scene before the deferred call runs.
+	if deferred and (not _scanned or not is_instance_valid(_root) or not _root.is_ancestor_of(node)): return
 	var id: int = (node as Node).get_instance_id()
 	if node is Light3D:
 		_lights[id] = node
+		_lamps_changed = true
 		_contract.add_light(node)
 		return
 	if node is GeometryInstance3D: _contract.add_geometry(node)
@@ -228,6 +313,7 @@ func _add(node: Variant) -> void:
 
 # Takes the waiting meshes in, for so many milliseconds (0: all of them).
 func _read(time: float) -> void:
+	if _waiting.is_empty(): return
 	var until := Time.get_ticks_usec() + time * 1000.0
 	var done := 0
 	while done < _waiting.size() and (time <= 0.0 or done == 0 or Time.get_ticks_usec() < until):
@@ -236,28 +322,53 @@ func _read(time: float) -> void:
 		if is_instance_valid(node) and (node as Node).is_inside_tree(): _take(node)
 	_waiting = _waiting.slice(done)
 
+func _materials_changed(object: TrackedMesh) -> bool:
+	if not is_instance_valid(object.node): return true
+	var mi := object.node
+	if mi.mesh == null or mi.mesh.get_instance_id() != object.mesh_id or _skipped(mi): return true
+	var surfaces: Array = object.surfaces
+	var accepted := 0
+	for i in mi.mesh.get_surface_count():
+		var material := mi.get_active_material(i) as BaseMaterial3D
+		if not _traceable(material): continue
+		if accepted >= surfaces.size(): return true
+		var made: Array = surfaces[accepted]
+		if made[1] != i or made[3] != material.get_instance_id() or made[4] != PtScene.look_hash(PtScene.look_of(material)): return true
+		accepted += 1
+	return accepted != surfaces.size()
+
+static func _shadow_mask(mode: GeometryInstance3D.ShadowCastingSetting) -> int:
+	if mode == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF: return Effect.RAY_SHADELESS
+	if mode == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY: return Effect.RAY_PROXY
+	return Effect.RAY_GEOMETRY
+
 func _take(mi: MeshInstance3D) -> void:
 	var id := mi.get_instance_id()
 	if _objects.has(id) or mi.mesh == null or _skipped(mi): return
-	var mask := Effect.RAY_GEOMETRY
-	if mi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF: mask = Effect.RAY_SHADELESS
-	elif mi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY: mask = Effect.RAY_PROXY
+	var shadow_mode := mi.cast_shadow
+	var mask := _shadow_mask(shadow_mode)
 	var skeleton: Skeleton3D = null
 	if not mi.skeleton.is_empty(): skeleton = mi.get_node_or_null(mi.skeleton) as Skeleton3D
 	var binds := PtScene.skin_binds(mi, skeleton) if skeleton != null else []
 	var morphs := mi.get_blend_shape_count() > 0
 	var dynamic := morphs or not binds.is_empty()
-	var surfaces := []   # [surface id, mesh surface]
+	var surfaces := []   # [surface id, mesh surface, ray mask, material id, authored look hash]
+	var skinned := PackedInt64Array()
 	for i in mi.mesh.get_surface_count():
 		var material := mi.get_active_material(i) as BaseMaterial3D
 		if not _traceable(material): continue
-		var key := "%d:%d:%d" % [mi.mesh.get_instance_id(), i, material.get_instance_id()]
-		if dynamic: key += ":%d" % id
 		var look := PtScene.look_of(material)
-		var radiance := _radiance(look)
+		var authored := PtScene.look_hash(look)
+		# A new instance can arrive after an in-place edit but before the
+		# other users of that resource have refreshed their old slots.
+		var key := "%d:%d:%d:%d" % [mi.mesh.get_instance_id(), i, material.get_instance_id(), authored]
+		if dynamic: key += ":%d" % id
+		var radiance := Color.BLACK
+		if look.has("emission_energy") and glowing_lights and _glow_count < mini(glow_limit, _glow_capacity) and _triangles(mi.mesh, i) <= GLOW_TRIANGLES:
+			radiance = _radiance(look)
 		# The surface is then dark to rays that find it by chance, so this must
 		# hold for every object that shares it: those lit the other way get their own.
-		look["gives_light"] = glowing_lights and radiance.get_luminance() > 0.05 and _glow_count() < glow_limit and _triangles(mi.mesh, i) <= GLOW_TRIANGLES
+		look["gives_light"] = radiance.get_luminance() > 0.05
 		if look.gives_light: key += ":glows"
 		var made := _scene.surface(key, mi.mesh, i, look, dynamic)
 		if made < 0: continue
@@ -266,17 +377,36 @@ func _take(mi: MeshInstance3D) -> void:
 			var area := 2.0 * (size.x * size.y + size.y * size.z + size.z * size.x)
 			if not _glows.has(id): _glows[id] = []
 			_glows[id].append([made, radiance, PtScene.glow_reach(radiance, area)])   # (as big as it is now)
-		surfaces.append([made, i, Effect.RAY_GLASS if Contract.is_glass(material) else mask])
-		if not binds.is_empty() and not _scene.skin(made, mi.mesh, i, binds.size()): binds = []
+			_glow_count += 1
+		surfaces.append([made, i, Effect.RAY_GLASS if Contract.is_glass(material) else mask, material.get_instance_id(), authored])
+		# A rigid surface shares the mesh, but not the other surfaces' weights.
+		if not binds.is_empty() and _scene.skin(made, mi.mesh, i, binds.size()): skinned.append(made)
 	if surfaces.is_empty(): return
-	_objects[id] = {"node": mi, "surfaces": surfaces, "branch": _branch(mi), "transform": Transform3D(), "still": 0, "held": false,
-		"skeleton": skeleton if not binds.is_empty() else null, "binds": binds, "pose": PackedByteArray(),
-		"morphs": PackedFloat32Array() if morphs and binds.is_empty() else null}
-
-func _glow_count() -> int:
-	var count := 0
-	for glows: Array in _glows.values(): count += glows.size()
-	return count
+	var object := TrackedMesh.new()
+	object.id = id
+	object.node = mi
+	object.mesh_id = mi.mesh.get_instance_id()
+	object.surfaces = surfaces
+	object.shadow_mode = shadow_mode
+	object.branch = _branch(mi)
+	object.animated = not skinned.is_empty() or morphs
+	if not skinned.is_empty():
+		var key := [skeleton.get_instance_id(), binds]
+		var rig: RigPose = _rigs.get(key)
+		if rig == null:
+			rig = RigPose.new()
+			rig.skeleton = skeleton
+			rig.binds = binds
+			rig.key = key
+			_rigs[key] = rig
+		rig.users += 1
+		object.rig = rig
+		object.skinned = skinned
+	if morphs: object.morphs = PackedFloat32Array()
+	_objects[id] = object
+	if not _branch_members.has(object.branch): _branch_members[object.branch] = {}
+	_branch_members[object.branch][object] = true
+	if not _object_list.is_empty(): _object_list = []
 
 static func _triangles(mesh: Mesh, surface: int) -> int:
 	if not mesh is ArrayMesh: return 0   # Godot's own shapes are small
@@ -286,20 +416,29 @@ static func _triangles(mesh: Mesh, surface: int) -> int:
 ## The mean light a look gives off.
 static func _radiance(look: Dictionary) -> Color:
 	var energy := float(look.get("emission_energy", 0.0))
-	if energy <= 0.0: return Color.BLACK
+	if energy <= 0.0 or float(look.get("cutoff", 0.0)) > 1.0: return Color.BLACK
 	var colour: Color = look.get("emission", Color.BLACK)
 	var texture: Texture2D = look.get("emission_texture")
 	if texture != null:
-		var mean := PtScene.average(texture)
+		var mean := PtScene.average(texture, look)
 		colour = colour * mean if look.get("emission_multiply", false) else colour + mean
 	return colour * energy
 
 func _drop(id: int) -> void:
-	_glows.erase(id)
-	var object: Dictionary = _objects[id]
+	if _glows.has(id):
+		_glow_count -= _glows[id].size()
+		_glows.erase(id)
+	var object: TrackedMesh = _objects[id]
+	if object.rig != null:
+		object.rig.users -= 1
+		if object.rig.users == 0: _rigs.erase(object.rig.key)
 	for made: Array in object.surfaces: _scene.release(made[0])
 	if object.held: _changed_branches[object.branch] = true
+	var members: Dictionary = _branch_members[object.branch]
+	members.erase(object)
+	if members.is_empty(): _branch_members.erase(object.branch)
 	_objects.erase(id)
+	_object_list = []   # replace rather than clear during a snapshot
 
 func _branch(node: Node) -> int:
 	while node.get_parent() != null and node.get_parent() != _root: node = node.get_parent()
@@ -310,73 +449,166 @@ func _skipped(node: Node) -> bool:
 	while p != null and p != _root:
 		if p.has_meta("pt_skip"): return true
 		p = p.get_parent()
-	return false
+	return p != _root   # left the traced subtree while waiting for a mesh read
 
 static func _traceable(material: BaseMaterial3D) -> bool:
 	if material == null or material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED: return false
 	if Contract.is_glass(material): return true
-	return material.transparency in [BaseMaterial3D.TRANSPARENCY_DISABLED, BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR]
+	if material.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR:
+		# Even a white texel cannot survive below the threshold. Omit
+		# the whole surface from primary retries and solid shadows too.
+		return material.albedo_color.a >= material.alpha_scissor_threshold
+	return material.transparency == BaseMaterial3D.TRANSPARENCY_DISABLED
 
 # -- per frame ------------------------------------------------------------------
 
 ## What submit() takes: [ops, moving instances, frame].
 func _snapshot() -> Array:
+	_snapshot_number += 1
 	var moving := []
-	for id: int in _objects.keys():
-		var object: Dictionary = _objects[id]
+	if _object_list.is_empty(): _object_list = _objects.values()
+	for object: TrackedMesh in _object_list:
 		if not is_instance_valid(object.node):
-			_drop(id)
+			_drop(object.id)
 			continue
-		var mi := object.node as MeshInstance3D
-		_animate(object, mi)
+		var mi := object.node
+		# Remove a hidden instance once. Its transform, shadow mask and
+		# animation can all catch up together on the first visible frame.
+		if not mi.is_visible_in_tree():
+			if object.held:
+				object.held = false
+				_changed_branches[object.branch] = true
+			object.still = 0
+			continue
+		# Games switch shadows on existing meshes. Only the instance mask
+		# changes, so a held branch can update without reloading geometry.
+		if mi.cast_shadow != object.shadow_mode:
+			object.shadow_mode = mi.cast_shadow
+			var mask := _shadow_mask(object.shadow_mode)
+			for made: Array in object.surfaces:
+				if made[2] == Effect.RAY_GLASS or made[2] == mask: continue
+				made[2] = mask
+				if object.held: _changed_branches[object.branch] = true
+		if object.animated: _animate(object, mi)
 		var transform := mi.get_global_transform_interpolated()   # as the raster draws it
-		var visible := mi.is_visible_in_tree()
-		if visible and transform == object.transform: object.still += 1
+		if transform == object.transform:
+			# A held mesh may still animate, but its instance is already in the branch.
+			if object.held: continue
+			object.still += 1
 		else: object.still = 0
 		object.transform = transform
-		var settled: bool = object.still >= SETTLE
+		var settled := object.still >= SETTLE
 		if settled != object.held:
 			object.held = settled
 			_changed_branches[object.branch] = true
-		if visible and not settled:
+		if not settled:
 			for made: Array in object.surfaces: moving.append([made[0], transform, made[2]])
 	if not _changed_branches.is_empty(): _hold()
 	var frame := _frame()
 	return [_scene.take_ops(), moving, frame]
 
 static func _jumped(now: Color, before: Color) -> bool:
-	return absf(now.get_luminance() - before.get_luminance()) > 0.3 * maxf(now.get_luminance(), before.get_luminance())
+	if now == before: return false
+	var current := now.get_luminance()
+	var previous := before.get_luminance()
+	if absf(current - previous) > 0.3 * maxf(current, previous): return true
+	# A colour cut can leave luminance unchanged. Compare against the peak
+	# channel so small changes to a near-black channel keep their history.
+	var threshold := 0.3 * maxf(now.v, before.v)
+	return absf(now.r - before.r) > threshold or absf(now.g - before.g) > threshold or absf(now.b - before.b) > threshold
 
 func _hold() -> void:
 	_held_list += 1
-	var entries := {}
-	for branch: int in _changed_branches: entries[branch] = []
-	for object: Dictionary in _objects.values():
-		if not object.held or not entries.has(object.branch): continue
-		for made: Array in object.surfaces: entries[object.branch].append([made[0], object.transform, made[2]])
-	for branch: int in entries:
-		if entries[branch].is_empty(): _branches.erase(branch)
-		else: _branches[branch] = [branch, _held_list, entries[branch]]
+	for branch: int in _changed_branches:
+		var entries := []
+		if _branch_members.has(branch):
+			for object: TrackedMesh in _branch_members[branch]:
+				if not object.held: continue
+				for made: Array in object.surfaces: entries.append([made[0], object.transform, made[2]])
+		if entries.is_empty(): _branches.erase(branch)
+		else: _branches[branch] = [branch, _held_list, entries]
+	_groups = _branches.values()   # Earlier frames may still be using the old array.
 	_changed_branches.clear()
 
-func _animate(object: Dictionary, mi: MeshInstance3D) -> void:
-	if object.skeleton != null:
-		if not is_instance_valid(object.skeleton): return
-		var matrices := PtScene.skin_matrices(object.skeleton, object.binds)
-		if matrices == object.pose: return
-		object.pose = matrices
-		for made: Array in object.surfaces: _scene.bones(made[0], matrices)
-	elif object.morphs != null:
+func _animate(object: TrackedMesh, mi: MeshInstance3D) -> void:
+	var rig := object.rig
+	if rig != null and is_instance_valid(rig.skeleton):
+		if rig.snapshot != _snapshot_number:
+			rig.matrices = PtScene.skin_matrices(rig.skeleton, rig.binds)
+			rig.snapshot = _snapshot_number
+		# Each mesh can have missed different updates while hidden.
+		if rig.matrices != object.pose:
+			object.pose = rig.matrices
+			for id: int in object.skinned: _scene.bones(id, rig.matrices)
+	if object.morphs != null:
 		var values := PackedFloat32Array()
 		for b in mi.get_blend_shape_count(): values.append(mi.get_blend_shape_value(b))
 		if values == object.morphs: return
+		var active := values.count(0.0) != values.size()
+		var baked: ArrayMesh
+		if active or object.skinned.size() != object.surfaces.size():
+			baked = mi.bake_mesh_from_current_blend_shape_mix()
+			if baked == null: return
 		object.morphs = values
-		var baked := mi.bake_mesh_from_current_blend_shape_mix()
 		for made: Array in object.surfaces:
-			_scene.pose(made[0], baked.surface_get_arrays(made[1])[Mesh.ARRAY_VERTEX])
+			if object.skinned.has(made[0]):
+				_scene.skin_pose(made[0], baked.surface_get_arrays(made[1])[Mesh.ARRAY_VERTEX] if active else PackedVector3Array())
+			else:
+				_scene.pose(made[0], baked.surface_get_arrays(made[1])[Mesh.ARRAY_VERTEX])
+
+func _collect_lamps() -> void:
+	_lamps.clear()
+	for id: int in _lights.keys():
+		var light: Variant = _lights[id]
+		if not is_instance_valid(light):
+			_lights.erase(id)
+		elif light is OmniLight3D or light is SpotLight3D:
+			_lamps.append(light)
+	_lamps_changed = false
+
+## PtScene.light_record's four rows, written together so the per-frame path
+## need not allocate an Array and a PackedFloat32Array for each lamp.
+func _light_records() -> PackedFloat32Array:
+	if _lamps_changed: _collect_lamps()
+	if _lamps.is_empty(): return PackedFloat32Array()
+	var limit := mini(_lamps.size(), _effect.light_limit) if _effect != null else _lamps.size()
+	var rows := PackedVector4Array()
+	rows.resize(limit * 4)
+	var at := 0
+	# Only membership is cached. A moving or newly visible lamp can take
+	# a place in this frame, in exactly the original order.
+	for l in _lamps:
+		if at == rows.size(): break
+		if not is_instance_valid(l):
+			_lamps_changed = true
+			continue
+		if not l.is_visible_in_tree() or l.light_energy <= 0.0 or l.light_negative: continue
+		var transform := l.global_transform
+		var p := transform.origin
+		var colour := l.light_color.srgb_to_linear() * l.light_energy
+		var clearance := 0.05 if Contract.saved_shadow(l) else 0.5
+		rows[at] = Vector4(p.x, p.y, p.z, maxf(l.light_size, light_size))
+		var spot := l as SpotLight3D
+		if spot != null:
+			var direction := -transform.basis.z.normalized()
+			rows[at + 1] = Vector4(colour.r, colour.g, colour.b, spot.spot_range)
+			rows[at + 2] = Vector4(direction.x, direction.y, direction.z, cos(deg_to_rad(spot.spot_angle)))
+			rows[at + 3] = Vector4(spot.spot_angle_attenuation, spot.spot_attenuation, clearance, l.light_specular)
+		else:
+			var omni := l as OmniLight3D
+			rows[at + 1] = Vector4(colour.r, colour.g, colour.b, omni.omni_range)
+			rows[at + 2] = Vector4(0.0, 0.0, 0.0, -2.0)
+			rows[at + 3] = Vector4(1.0, omni.omni_attenuation, clearance, l.light_specular)
+		at += 4
+	if _lamps_changed: _collect_lamps()   # freed without a removal callback
+	rows.resize(at)
+	return rows.to_byte_array().to_float32_array()
+
+func _sun_on() -> bool:
+	return is_instance_valid(_sun) and _sun.is_visible_in_tree() and _sun.light_energy > 0.0 and not _sun.light_negative
 
 func _frame() -> Dictionary:
-	var sun_on := is_instance_valid(_sun) and _sun.is_visible_in_tree() and _sun.light_energy > 0.0
+	var sun_on := _sun_on()
 	var sun := _sun.light_color.srgb_to_linear() * _sun.light_energy if sun_on else Color.BLACK
 	var toward := _sun.global_transform.basis.z.normalized() if sun_on else Vector3.UP
 	var ambient: Color = sky if sky is Color else (_contract.saved_ambient(_environment, _sky_mean) if _environment != null else Color.BLACK)
@@ -389,31 +621,20 @@ func _frame() -> Dictionary:
 	if not _light_seen.is_empty() and (toward.dot(_light_seen[1]) < 0.999 or _jumped(sun, _light_seen[0]) or _jumped(ambient, _light_seen[2])):
 		_effect.reset_history()
 	_light_seen = seen
-	var records := PackedFloat32Array()
-	for id: int in _lights.keys():
-		var light: Variant = _lights[id]
-		if not is_instance_valid(light):
-			_lights.erase(id)
-			continue
-		if not (light is OmniLight3D or light is SpotLight3D): continue
-		var l := light as Light3D
-		if not l.is_visible_in_tree() or l.light_energy <= 0.0: continue
-		var shadowed := Contract.saved_shadow(l)
-		records.append_array(PackedFloat32Array(PtScene.light_record(l, l.light_color.srgb_to_linear() * l.light_energy,
-			maxf(l.light_size, light_size), 0.05 if shadowed else 0.5, l.light_specular)))
 	var glows := []
 	for id: int in _glows:
-		var object: Dictionary = _objects.get(id, {})
-		if object.is_empty() or not (object.node as Node3D).is_visible_in_tree(): continue
+		var object: TrackedMesh = _objects.get(id)
+		if object == null or not object.node.is_visible_in_tree(): continue
 		for glow: Array in _glows[id]: glows.append([glow[0], object.transform, glow[1], glow[2]])
-	var values := {"glows": glows, "statics": [], "static_version": 0, "groups": _branches.values(), "held_list": _held_list, "lights": records,
+	var values := {"glows": glows, "statics": [], "static_version": 0, "groups": _groups, "held_list": _held_list, "lights": _light_records(),
 		"sun_direction": Vector4(toward.x, toward.y, toward.z, tan(SUN_RADIUS)),
 		"sun_color": Vector4(sun.r, sun.g, sun.b, 1.0 if sun_on else 0.0),
 		"ambient": Vector4(ambient.r, ambient.g, ambient.b, 0.5), "fog": fog,
 		"tuning": Vector4(1.0, 0.0, 0.5, _sun.light_specular if sun_on else 0.0),
 		"sky_top": Vector4(ambient.r, ambient.g, ambient.b, reflections),
 		"sky_horizon": Vector4(ambient.r, ambient.g, ambient.b, 1.0),
-		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale, "filter_passes": filter_passes, "sky_image": _sky_image,
+		"history": history, "samples": samples, "bounces": bounces, "view_flags": view_flags, "scale": resolution_scale, "filter_passes": filter_passes,
+		"sky_image": null if sky is Color else _sky_image,
 		"user": user, "textures": user_textures}
 	if quality != "": values.merge(Quality.values(quality), true)
 	return values

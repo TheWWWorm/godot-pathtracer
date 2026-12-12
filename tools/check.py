@@ -6,7 +6,7 @@
     --only WORDS    only the checks whose name holds one of these, comma separated
     --update        save new reference pictures instead of comparing with them
 
-Needs a graphics card with hardware ray tracing: the checks draw real pictures.
+Needs Godot 4.8 and hardware ray queries. The checks draw real pictures.
 Exit code 0 when everything passed.
 """
 import argparse
@@ -20,14 +20,28 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # name, arguments for the lab
 CHECKS = [
+    ("scene cache and skinning", ["--script", "res://lab/probe_scene.gd"]),
+    ("GPU skinning", ["--script", "res://lab/probe_skin.gd"]),
+    ("geometry streaming", ["--script", "res://lab/probe_expand.gd"]),
+    ("lamp grid", ["--script", "res://lab/probe_grid.gd"]),
+    ("posed lights", ["--script", "res://lab/probe_glow.gd"]),
     ("pictures", ["--check"]),
-    ("pictures without ray queries", ["--check", "--no-queries"]),
     ("quality", ["--features"]),
     ("features", ["res://lab/gallery.tscn", "--features"]),
+    ("edge cells", ["res://lab/gallery.tscn", "--features", "--cells"]),
+    ("reflection motion", ["res://lab/gallery.tscn", "--features", "--reflection-motion"]),
+    ("primary rays and spotlights", ["res://lab/gallery.tscn", "--features", "--precision"]),
     ("budget", ["--budget"]),
     ("guides", ["--guides"]),
+    ("history", ["--history"]),
+    ("matte", ["--matte"]),
+    ("solid shadows", ["--solid-shadow"]),
     ("fallback prepare", ["--fail=prepare"]),
     ("fallback resize", ["--fail=resize"]),
+    ("fallback growth", ["--fail=grow"]),
+    ("fallback jobs", ["--fail=jobs"]),
+    ("fallback glow growth", ["--fail=glow_grow"]),
+    ("fallback textures", ["--fail=textures"]),
     ("fallback compile", ["--fail=compile"]),
 ]
 # Lines Godot prints that mean nothing is wrong.
@@ -40,8 +54,11 @@ def run(godot, gpu, arguments, seconds=300, frames=0):
         command += ["--quit-after", str(frames)]
     if gpu is not None:
         command += ["--gpu-index", str(gpu)]
-    command += [a for a in arguments if a.startswith("res://")]
-    command += ["--"] + [a for a in arguments if not a.startswith("res://")]
+    if "--script" in arguments:
+        command += arguments
+    else:
+        command += [a for a in arguments if a.startswith("res://")]
+        command += ["--"] + [a for a in arguments if not a.startswith("res://")]
     try:
         done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=seconds)
         return done.returncode, done.stdout + done.stderr
@@ -92,12 +109,21 @@ def main():
     parser.add_argument("--only", default="")
     parser.add_argument("--update", action="store_true")
     options = parser.parse_args()
+    version = subprocess.check_output([options.godot, "--version"], text=True, timeout=15).strip()
+    match = re.match(r"(\d+)\.(\d+)", version)
+    if not match or tuple(map(int, match.groups())) < (4, 8):
+        parser.error(f"Godot 4.8 or newer is required, got {version!r}")
+    if options.only and not any(word in name for name, _ in CHECKS for word in options.only.split(",")):
+        parser.error("no checks match --only")
+    print(f"Godot {version}")
     failures = 0
     if options.all_gpus:
         for index in range(8):
             code, output = run(options.godot, index, [], 60, 3)
             found, _ = card(output)
             if found != index:
+                if index == 0:
+                    sys.exit("No GPU detected. No checks ran.")
                 break
             failures += check(options.godot, index, options)[1]
     else:

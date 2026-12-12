@@ -1,8 +1,8 @@
 # Godot Pathtracer
 
-A hardware path tracer for Godot 4.8 games, shared as one addon (4.7 runs it
-too, slower). It needs stock Godot (Forward+, Vulkan) and a GPU with hardware ray tracing;
-anywhere else a game keeps its ordinary lighting.
+A shared hardware path tracer for Godot 4.8 games. It uses Forward+ and
+Vulkan ray queries. Games keep their ordinary lighting when the renderer
+or graphics card cannot trace.
 
 Its checks pass on NVIDIA (RTX 3090 and 3090 Ti) and AMD (RX 7900 XTX) cards. It
 has not been tried on Intel.
@@ -23,15 +23,87 @@ feature doing what it should (`lab/gallery.gd`), overflow the geometry budget
 and fail on purpose. When a change is meant to alter the picture, look at
 `lab/out`, then save new references with `--only pictures --update`.
 
+To check camera precision and spotlight brightness in isolation, run
+
+    godot --path . --fixed-fps 60 res://lab/gallery.tscn -- --features --precision
+
+The gallery compares ray directions and reprojected lighting near the
+origin and 32,768 metres away. It pans both perspective and orthographic
+cameras. The spotlight test checks that soft shadows preserve the centre
+brightness of a narrow, unobstructed beam.
+
 To time a change fairly on a busy graphics card, put one side of it behind a
 macro and let the lab time both by turns:
 
     godot --path . --disable-vsync res://lab/bench.tscn -- --ab=MY_MACRO:0 --picture
 
-That is the benchmark: a street with hundreds of things and 48 lamps, at
-1920x1080. `--picture` also says whether the two look the same and which is the
+The benchmark renders a street with hundreds of objects and 48 lamps at
+1920x1080. Each turn replays the same motion and flicker in 1/60-second
+simulation steps while measuring elapsed time. Add `--pan` to test reprojection
+as the camera moves three metres either side of its starting point while
+tracking the same target. `--picture` freezes the scene and camera for the
+image comparison and says whether the two look the same and which is the
 noisier. `-- --bench` just times it. Run it twice: the first start of a changed
 shader is slower, as the driver goes on improving it for the next.
+
+Use `--scale=2` to benchmark lighting at half resolution, as in the low and
+medium presets. The pictures also use that scale. To compare grouped lighting
+work with the original pixel order, run
+
+    godot --path . --disable-vsync res://lab/bench.tscn -- --scale=2 --ab=PT_GROUP_CELLS:0 --picture
+
+To compare secondary hits on self-lit scenery, run
+
+    godot --path . --disable-vsync res://lab/bench.tscn -- --fullbright --ab=PT_STOP_BLACK:1 --picture
+
+This benchmark converts objects above the pavement to pure emission when
+a secondary ray hits them. The pavement still reflects light normally.
+
+To measure the cost of rebuilding the lamp grid, move 16 lamps every frame.
+The second variant builds the grid but keeps the same direct light loop.
+Compare the `all` timings. Some drivers report zero for `expanded` even
+when dispatching the grid update.
+
+    godot --path . --disable-vsync res://lab/bench.tscn -- --moving-lamps --ab=PT_LAMP_CELLS:0
+
+To measure CPU setup for 128 animated copies of a mesh, run
+
+    godot --path . --script res://lab/probe_skin.gd -- --bench-skin
+
+This reports median time to create skin buffers and bindings across nine
+runs. It checks GPU poses with four and eight bone weights, private blend
+shapes, and removal of the first instance while another is still moving.
+
+To measure job packing when a prop loads alongside 2,000 animated surfaces
+and check GPU output across the 65,535-workgroup dispatch boundary, run
+
+    godot --headless --path . --script res://lab/probe_scene.gd
+    godot --path . --script res://lab/probe_expand.gd
+
+For isolated grid checks and timings, run
+
+    godot --path . --script res://lab/probe_grid.gd -- --bench-grid
+
+The probe compares the active cells from shared memory and direct storage
+reads, checks coverage at lamp boundaries and tests large world coordinates.
+Timings are median elapsed microseconds per rebuild over synchronized batches
+of 128 dispatches, including barriers. They cover only the grid work.
+
+To check the sampling weights of animated emitters and time pose updates, run
+
+    godot --path . --script res://lab/probe_glow.gd -- --bench-glow
+
+The probe checks two transforms sharing one mesh, including collapsed triangles
+and the 1,024-triangle table limit. Each timing is the median elapsed time per
+update over seven synchronized batches of 64 updates. To measure one-sample
+noise on a panel with uneven triangles, run
+
+    godot --path . --fixed-fps 60 res://lab/gallery.tscn -- --features --radiance
+
+The street has no glass. To compare automatic reflection selection with
+the full refraction pipeline on the same camera paths, run
+
+    godot --path . --disable-vsync res://lab/bench.tscn -- --ab=PT_GLASS:1 --picture
 
 Then put it in a game, and check the game before committing there:
 

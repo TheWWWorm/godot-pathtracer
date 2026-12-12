@@ -10,6 +10,7 @@ extends Node3D
 ##   godot --path . --fixed-fps 60 -- --features       how well each feature does its job
 ##   godot --path . --fixed-fps 60 -- --budget         a scene too big for its budget
 ##   godot --path . --fixed-fps 60 -- --guides         the guides a denoiser may ask for
+##   godot --path . --fixed-fps 60 -- --history        history resets and specular limits
 ##
 ## Prints CHECK lines; exit code 0 when all passed. Images go to lab/out.
 
@@ -47,7 +48,6 @@ func _ready() -> void:
 		if arg == "--check": _check = true
 		elif arg == "--update": _update = true
 		elif arg == "--budget": _budget = true
-		elif arg == "--no-queries": Effect.allow_ray_queries = false   # trace as before Godot 4.8
 		elif arg == "--features": _features = true
 		elif arg == "--guides": _guides = true
 		elif arg.begins_with("--ab="): _ab = arg.get_slice("=", 1)
@@ -55,7 +55,10 @@ func _ready() -> void:
 	_build()
 	_tracer = Tracer.new()
 	add_child(_tracer)
-	if _fail != "": _run_fallback()
+	if "--history" in OS.get_cmdline_user_args(): _run_history()
+	elif "--matte" in OS.get_cmdline_user_args(): _run_matte()
+	elif "--solid-shadow" in OS.get_cmdline_user_args(): _run_solid_shadow()
+	elif _fail != "": _run_fallback()
 	elif _budget: _run_budget()
 	elif _features: _run_features()
 	elif _guides: _run_guides()
@@ -82,6 +85,10 @@ func _unhandled_key_input(event: InputEvent) -> void:
 func _run_checks() -> void:
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	await _frames(90)
+	# A fast display can finish 90 frames before the one-second pose settles.
+	if _time < 1.0:
+		_time = 1.0
+		await _frames(4)
 	var raster := await _shot("raster")
 	var missing := _tracer.start(self, _camera, _environment, _sun)
 	if missing != "":
@@ -128,11 +135,74 @@ func _run_checks() -> void:
 
 	for picture: Array in [["traced", traced], ["light", light]]: _compare(picture[0], picture[1])
 
+	# All pixels must still find their surface when only a subset traces light.
+	# The bottom edge cuts through an 8x8 group of cells at these scales.
+	_tracer.view_flags = Effect.VIEW_MATCH
+	for scale in [2, 3, 4]:
+		_tracer.resolution_scale = scale
+		await _frames(5)
+		var scaled := await _shot("match%d" % scale)
+		_result("1/%d resolution preserves surface matches" % scale, scaled.get_data() == match_view.get_data())
+	await _check_animated_corners()
 	_tracer.stop()
 	await _frames(20)
 	var after := await _shot("raster_after")
 	_result("stopping restores the raster", _difference(raster, after) < 0.05, "mean %.3f of 255" % _difference(raster, after))
 	_finish()
+
+func _pole_corners() -> Dictionary:
+	var effect: Effect = _tracer._effect
+	var sample := {}
+	RenderingServer.call_on_render_thread(func() -> void:
+		var rd := RenderingServer.get_rendering_device()
+		for slot: Dictionary in effect._slots.values():
+			if slot.skin.is_empty(): continue
+			sample.vertices = rd.buffer_get_data(effect._source, slot.vertex * 12, slot.vertices * 12)
+			sample.source_uv = rd.buffer_get_data(effect._source_uv, slot.vertex * 8, slot.vertices * 8)
+			sample.indices = rd.buffer_get_data(effect._indices, slot.corner * 4, slot.corners * 4)
+			sample.uv = rd.buffer_get_data(effect._corner_uv, slot.corner * 8, slot.corners * 8)
+			sample.xyz = rd.buffer_get_data(effect._corners, slot.corner * 12, slot.corners * 12)
+			break
+	)
+	await _frames(2)
+	return sample
+
+func _check_animated_corners() -> void:
+	_driven = true
+	var initial := _skeleton.get_bone_pose_rotation(1)
+	var rest := await _pole_corners()
+	# Force both input buffers and both UV buffers to move while a
+	# skinned slot, its bindings and its acceleration structure are live.
+	var before := _tracer.stats()
+	var plane := PlaneMesh.new()
+	plane.subdivide_width = 260
+	plane.subdivide_depth = 260
+	var extra := _add_mesh(plane, _material(Color.WHITE), Vector3(0, -40, 0))
+	await _traced(6)
+	var grown := _tracer.stats()
+	var held := await _pole_corners()
+	_result("the sign alone needs sampling weights", before.glow_triangles == 12 and before.glow_storage == 64
+		and grown.glow_storage == before.glow_storage, str([before.glow_triangles, grown.glow_storage]))
+	_result("growing geometry keeps the skinned mesh and its UVs", grown.vertex_storage > before.vertex_storage
+		and grown.corner_storage > before.corner_storage and grown.skipped == 0 and not rest.is_empty() and held == rest,
+		str([before.vertex_storage, before.corner_storage, grown.vertex_storage, grown.corner_storage]))
+	print("MEASURE geometry inputs and UVs, bytes before growth %d, after %d, budget %d" % [
+		before.vertex_storage * 20 + before.corner_storage * 12, grown.vertex_storage * 20 + grown.corner_storage * 12,
+		grown.vertex_capacity * 20 + grown.corner_capacity * 12])
+	extra.queue_free()
+	var previous := rest
+	# The second pose can reuse the first pose's expansion jobs.
+	for angle in [-0.5, 0.25]:
+		_skeleton.set_bone_pose_rotation(1, Quaternion(Vector3.FORWARD, angle))
+		await _frames(4)
+		var current := await _pole_corners()
+		_result("pole at %.2f moves with stable texture coordinates" % angle,
+			not rest.is_empty() and not current.is_empty() and not previous.is_empty()
+			and not current.uv.is_empty() and current.uv.to_float32_array().has(1.0)
+			and current.uv == rest.uv and not current.xyz.is_empty() and current.xyz != previous.xyz)
+		previous = current
+	_skeleton.set_bone_pose_rotation(1, initial)
+	_driven = false
 
 ## Times the tracer as it is against itself with a GLSL macro defined, turn by
 ## turn, so that whatever else the graphics card is doing burdens both alike:
@@ -173,10 +243,161 @@ func _error(a: Image, b: Image) -> float:
 	for i in x.size(): sum += (x[i] - y[i]) * (x[i] - y[i])
 	return sqrt(float(sum) / x.size())
 
-# How far pictures are from a converged one (MEASURE lines), in 255ths.
+# Observe the frame block sent to the rays on frames that actually trace.
+class HistoryProbe extends RefCounted:
+	var frames := []
+
+	func denoise(effect: Effect, _buffers, _scene, _size) -> bool:
+		_record.call_deferred(effect._frame_number, effect._sky_image, effect._frame_data.decode_u32(284) & 1)
+		return false
+
+	func _record(number: int, sky: Image, reset: int) -> void:
+		frames.append([number, sky, reset])
+
+func _run_history() -> void:
+	_driven = true
+	var probe := HistoryProbe.new()
+	# Only the hook shines, alternating black and white. With a two-frame
+	# limit, ask the hook to discard even the one previous sample.
+	var missing := _tracer.start(self, _camera, _environment, _sun, {"denoiser": probe, "defines": "#define PT_MATTE 1", "hooks": """
+#define PT_HOOK_SHADE
+bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light) {
+	light = frame.ambient.rgb + frame.sun_color.rgb;
+	return true;
+}
+#define PT_HOOK_SHINE
+vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state) {
+	return vec3(float(frame.info.x & 1u));
+}
+#define PT_HOOK_HISTORY
+float pt_hook_history(PtSurface s, float history) {
+	return frame.counts.y == 2u ? 0.0 : history;
+}
+"""})
+	if missing != "" or not await _traced(12):
+		_result("available", missing == "", missing)
+		_finish()
+		return
+	var sky := Image.create(16, 8, false, Image.FORMAT_RGBAH)
+	sky.fill(Color.SKY_BLUE)
+	_tracer._sky_image = sky
+	await _traced(8)
+	var changed := false
+	for i in range(1, probe.frames.size() - 1):
+		if probe.frames[i][1] == sky and probe.frames[i - 1][1] != sky:
+			changed = probe.frames[i][2] == 1 and probe.frames[i + 1][2] == 0
+	_result("new sky resets history on its first frame only", changed)
+	var meshes := find_children("*", "MeshInstance3D", true, false)
+	for mesh in meshes: mesh.hide()
+	await _frames(8)
+	for mesh in meshes: mesh.show()
+	await _traced(8)
+	var resumed := false
+	for i in range(1, probe.frames.size() - 1):
+		if probe.frames[i][0] > probe.frames[i - 1][0] + 1:
+			resumed = probe.frames[i][2] == 1 and probe.frames[i + 1][2] == 0
+	_result("tracing resumes with fresh history after an empty scene", resumed)
+	await _check_colour_history()
+	await _check_specular_history()
+	_tracer.stop()
+	_finish()
+
+func _check_colour_history() -> void:
+	var effect: Effect = _tracer._effect
+	var green := Color(0.0, Color.RED.get_luminance() / Color.GREEN.get_luminance(), 0.0)
+	var floor_uv := _camera.unproject_position(Vector3(0.5, 0.0, 1.5)) / get_viewport().get_visible_rect().size
+	for source: String in ["sky", "sun"]:
+		_sun.light_energy = 1.0 if source == "sun" else 0.0
+		_sun.light_color = Color.RED
+		_tracer.sky = Color.RED if source == "sky" else Color.BLACK
+		await _traced(26)
+		if source == "sky": _tracer.sky = green
+		else: _sun.light_color = green.linear_to_srgb()
+		await _traced(2)
+		var sample := {}
+		RenderingServer.call_on_render_thread(func() -> void:
+			var rd := RenderingServer.get_rendering_device()
+			var rid := effect.image("light")
+			var format := rd.texture_get_format(rid)
+			var pixel := Vector2i(floor_uv * Vector2(format.width, format.height))
+			var offset := 8 * (pixel.y * format.width + pixel.x)
+			var bytes := rd.texture_get_data(rid, 0)
+			sample.value = Color(bytes.decode_half(offset), bytes.decode_half(offset + 2), bytes.decode_half(offset + 4))
+		)
+		await _frames(2)
+		var light: Color = sample.get("value", Color.BLACK)
+		_result("equal-luminance %s colour cut discards the old light" % source,
+			light.r < 0.001 and absf(light.g - green.g) < 0.002, str(light))
+
+func _check_specular_history() -> void:
+	var effect: Effect = _tracer._effect
+	var floor_uv := _camera.unproject_position(Vector3(0.5, 0.0, 1.5)) / get_viewport().get_visible_rect().size
+	for limit in [24, 1, 2]:
+		_tracer.history = limit
+		if not await _traced(8): return
+		var sample := {}
+		RenderingServer.call_on_render_thread(func() -> void:
+			var rd := RenderingServer.get_rendering_device()
+			var rid := effect.image("specular")
+			var format := rd.texture_get_format(rid)
+			var image := Image.create_from_data(format.width, format.height, false, Image.FORMAT_RGBAH, rd.texture_get_data(rid, 0))
+			sample.floor = image.get_pixelv(Vector2i(floor_uv * Vector2(image.get_size())))
+			sample.expected = float(effect._frame_data.decode_u32(272) & 1)
+		)
+		await _frames(2)
+		var shine: Color = sample.get("floor", Color.TRANSPARENT)
+		if limit == 24:
+			_result("highlights accumulate with history", shine.a > 1.0 and shine.r > 0.1 and shine.r < 0.9, str(shine))
+		else:
+			var reason := "one-frame limit" if limit == 1 else "history hook"
+			_result("highlights respect the " + reason, shine.a == 1.0 and shine.r == sample.expected, str(shine))
+
+## Compare the same matte scene with and without separate reflection storage.
+func _run_matte() -> void:
+	_driven = true
+	var references := {}
+	for specular in [true, false]:
+		var setup := {"defines": "#define PT_MATTE 1"} if specular else {"specular": false}
+		var missing := _tracer.start(self, _camera, _environment, _sun, setup)
+		if missing != "":
+			_result("matte tracer available", false, missing)
+			break
+		var effect: Effect = _tracer._effect
+		for scale in [1, 3]:
+			_tracer.resolution_scale = scale
+			if not await _traced(SETTLE): break
+			var picture := await _shot("matte%d_%s" % [scale, specular])
+			var storage := {}
+			RenderingServer.call_on_render_thread(func() -> void:
+				var rd := RenderingServer.get_rendering_device()
+				storage.available = effect.image("specular").is_valid()
+				storage.bytes = 0
+				for name in ["specular0", "specular1"]:
+					var format := rd.texture_get_format(effect._images[name])
+					storage.bytes += format.width * format.height * 8
+			)
+			await _frames(2)
+			_result("specular image availability follows setup", storage.get("available") == specular)
+			if specular:
+				references[scale] = [picture, storage.bytes]
+			else:
+				var difference := _difference(references[scale][0], picture)
+				print("MEASURE matte 1/%d: %d bytes saved, mean difference %.3f of 255" % [scale, references[scale][1] - storage.bytes, difference])
+				_result("matte bindings use two single pixels", storage.bytes == 16)
+				_result("matte lighting is unchanged at 1/%d" % scale, difference < 0.1)
+		_tracer.stop()
+		if _failures: break
+	_finish()
+
 func _run_guides() -> void:
 	await _frames(90)
-	var missing := _tracer.start(self, _camera, _environment, _sun, {"guides": true})
+	var missing := _tracer.start(self, _camera, _environment, _sun, {"guides": true, "hooks": """
+#define PT_HOOK_GUIDES
+vec4 pt_hook_guides(PtSurface s, vec4 material) {
+	if (pt_scale() > 1) material.gb = vec2(PT_PIXEL);
+	return material;
+}
+"""})
 	if missing != "" or not await _traced(SETTLE):
 		_result("available", missing == "", missing)
 		_finish()
@@ -190,16 +411,26 @@ func _run_guides() -> void:
 	_result("the light reaches the picture as traced", _difference(smoothed, raw) > 0.5, "mean %.2f of 255" % _difference(smoothed, raw))
 	var effect: Effect = _tracer._effect
 	var material := {}
-	RenderingServer.call_on_render_thread(func() -> void:
+	var read_guides := func() -> void:
 		var rid := effect.image("material")
 		if rid.is_valid():
 			var rd := RenderingServer.get_rendering_device()
 			var format := rd.texture_get_format(rid)
 			material.size = Vector2i(format.width, format.height)
-			material.data = rd.texture_get_data(rid, 0))
+			material.data = rd.texture_get_data(rid, 0)
+			material.shared = effect.image("surface") == effect.image("guide")
+			var bytes := 0
+			for texture: RID in effect._images.values():
+				var info := rd.texture_get_format(texture)
+				bytes += info.width * info.height * (4 if info.format == RenderingDevice.DATA_FORMAT_R32_UINT else 8)
+			material.bytes = bytes
+	RenderingServer.call_on_render_thread(read_guides)
 	await _frames(2)
 	_result("the material image is made", material.has("data"))
 	if material.has("data"):
+		print("MEASURE full-resolution images with guides: %d bytes" % material.bytes)
+		_result("full-resolution surface uses the current guide", material.shared)
+		_result("filtering reuses history storage", material.bytes <= material.size.x * material.size.y * 80 + 4)
 		var image := Image.create_from_data(material.size.x, material.size.y, false, Image.FORMAT_RGBAH, material.data)
 		var floor_at := Vector2i(_camera.unproject_position(Vector3(0.5, 0.0, 1.5)) * Vector2(material.size) / get_viewport().get_visible_rect().size)
 		var wall_at := Vector2i(_camera.unproject_position(Vector3(-3.89, 1.0, 0.5)) * Vector2(material.size) / get_viewport().get_visible_rect().size)
@@ -207,6 +438,20 @@ func _run_guides() -> void:
 		var on_wall := image.get_pixelv(wall_at)
 		_result("the glossy floor is told with its roughness and its reflection", absf(on_floor.r - 0.22) < 0.02 and on_floor.a > 0.0, str(on_floor))
 		_result("the matte wall is told rough, without a reflection", on_wall.r > 0.8 and on_wall.a == 0.0, str(on_wall))
+		_tracer.resolution_scale = 3
+		await _frames(5)
+		RenderingServer.call_on_render_thread(read_guides)
+		await _frames(2)
+		print("MEASURE third-resolution images with guides: %d bytes" % material.bytes)
+		_result("scaled lighting keeps a separate full-resolution surface", not material.shared)
+		var grouped := Image.create_from_data(material.size.x, material.size.y, false, Image.FORMAT_RGBAH, material.data)
+		var correct := true
+		for y in 3:
+			for x in 3:
+				var at := floor_at + Vector2i(x, y)
+				var guide := grouped.get_pixelv(at)
+				if guide.g != at.x or guide.b != at.y: correct = false
+		_result("guide hooks see the picture coordinates of all nine pixels", correct)
 	_tracer.view_flags = 0
 	_tracer.filter_passes = 4
 	_finish()
@@ -220,16 +465,17 @@ func _run_features() -> void:
 	await _measure_still()
 	await _measure_motion()
 	await _measure_shadow()
+	await _measure_motion(2)
 	_finish()
 
 ## The picture with the noise gone: the mean of several of many samples. (One
 ## long average drifts: the history's half floats lose its small steps.)
-func _converged(label: String) -> Image:
+func _converged(label: String, scale := 1) -> Image:
 	const PICTURES := 12
 	var kept := [_tracer.samples, _tracer.history, _tracer.resolution_scale]
 	_tracer.samples = 8
 	_tracer.history = 24
-	_tracer.resolution_scale = 1
+	_tracer.resolution_scale = scale
 	_tracer.reset_history()
 	var sums := PackedInt32Array()
 	var image: Image = null
@@ -250,7 +496,7 @@ func _converged(label: String) -> Image:
 
 func _measure_still() -> void:
 	var goal := await _converged("goal_still")
-	for scale: int in [1, 2, 3]:
+	for scale: int in [1, 2, 3, 4]:
 		_tracer.resolution_scale = scale
 		_tracer.reset_history()
 		await _traced(6)
@@ -258,14 +504,18 @@ func _measure_still() -> void:
 		await _traced(60)
 		var settled := _difference(goal, await _shot("still%d" % scale))
 		var gpu := await _gpu_time()
-		print("MEASURE still, 1/%d resolution: %.2f after 6 frames, %.2f settled, %.2f ms" % [scale, early, settled, gpu])
-		_result("1/%d resolution is close to the converged picture" % scale, settled < [1.0, 1.4, 1.8][scale - 1], "%.2f" % settled)
+		var timing := "%.2f ms GPU p25" % gpu if gpu > 0.0 else "GPU timing unavailable"
+		print("MEASURE still, 1/%d resolution: %.2f after 6 frames, %.2f settled, %s" % [scale, early, settled, timing])
+		_result("1/%d resolution is close to the converged picture" % scale, settled < [1.0, 1.4, 1.8, 2.2][scale - 1], "%.2f" % settled)
+		if scale > 1:
+			_result("1/%d history sharpens a still picture" % scale, settled < early)
 	_tracer.resolution_scale = 1
 
 ## A box sliding and turning, and a bending pole: their light must keep up with
 ## them, without noise.
-func _measure_motion() -> void:
+func _measure_motion(scale := 1) -> void:
 	_driven = true
+	_tracer.resolution_scale = scale
 	var from := _box.position
 	for speed: float in [0.05, 0.015]:
 		for i in 60:
@@ -273,13 +523,25 @@ func _measure_motion() -> void:
 			_box.rotation.y = i * speed * 0.6
 			_skeleton.set_bone_pose_rotation(1, Quaternion(Vector3.FORWARD, -0.6 + i * speed * 0.4))
 			await get_tree().process_frame
-		var moving := await _shot("moving")
-		var goal := await _converged("goal_moving")
-		print("MEASURE moving %.1f m/s: %.2f on the box, %.2f on the pole, %.2f everywhere" % [speed * 60.0,
+		var label := "moving" if scale == 1 else "moving%d" % scale
+		var moving := await _shot(label)
+		var goal := await _converged("goal_" + label)
+		print("MEASURE moving %.1f m/s at 1/%d: %.2f on the box, %.2f on the pole, %.2f everywhere" % [speed * 60.0, scale,
 			_difference_in(goal, moving, _area_of(_box)), _difference_in(goal, moving, _area_of(_skeleton.get_child(0))), _difference(goal, moving)])
 	_box.position = from
 	_box.rotation = Vector3.ZERO
+	_tracer.resolution_scale = 1
 	_driven = false
+
+## Force solid shadows even in a scene with cutouts.
+func _run_solid_shadow() -> void:
+	_driven = true
+	var missing := _tracer.start(self, _camera, _environment, _sun, {"defines": "#define PT_SOLID_SHADOWS 1"})
+	if missing == "" and await _traced(SETTLE):
+		await _measure_shadow()
+	else:
+		_result("solid shadows available", false, missing)
+	_finish()
 
 ## A box sliding past the lamp, with the sun out: its shadow on the floor must not stay behind.
 func _measure_shadow() -> void:
@@ -300,6 +562,7 @@ func _measure_shadow() -> void:
 	var goal := await _converged("goal_shadow")
 	var off := pictures.map(func(picture: Image) -> float: return _difference_in(goal, picture, floor_seen))
 	print("MEASURE shadow of a box at 1.8 m/s by a lamp: %.2f as it stops, %.2f after 6 frames, %.2f after 17" % off)
+	_result("the lamp shadow catches up within six frames", off[1] < 2.5, "%.2f of 255" % off[1])
 	_box.position = from
 	_sun.visible = true
 	_driven = false
@@ -314,17 +577,22 @@ func _area_of(node: MeshInstance3D) -> Rect2i:
 func _difference_in(a: Image, b: Image, area: Rect2i) -> float:
 	return _difference(a.get_region(area), b.get_region(area))
 
-## Milliseconds of GPU time the tracer takes, the best of several frames.
+## Lower quartile of complete GPU timings, as in bench.gd.
 func _gpu_time() -> float:
 	var rd := RenderingServer.get_rendering_device()
-	var best := 1e9
+	var times := PackedFloat64Array()
 	for frame in 120:
 		await get_tree().process_frame
 		var from := -1
 		for i in rd.get_captured_timestamps_count():
 			if rd.get_captured_timestamp_name(i) == "PT begin": from = rd.get_captured_timestamp_gpu_time(i)
-			elif rd.get_captured_timestamp_name(i) == "PT end" and from >= 0: best = minf(best, (rd.get_captured_timestamp_gpu_time(i) - from) / 1000000.0)
-	return best
+			elif rd.get_captured_timestamp_name(i) == "PT end" and from >= 0:
+				var elapsed := rd.get_captured_timestamp_gpu_time(i) - from
+				if elapsed > 0: times.append(elapsed / 1000000.0)
+				from = -1
+	if times.is_empty(): return 0.0
+	times.sort()
+	return times[times.size() / 4]
 
 ## What does not fit keeps raster light, and is taken in once there is room.
 func _run_budget() -> void:
@@ -344,7 +612,8 @@ func _run_budget() -> void:
 	if not await _traced(20):
 		_finish()
 		return
-	_result("what does not fit is left out", int(_tracer.stats().skipped) > 0, str(_tracer.stats()))
+	var limited := _tracer.stats()
+	_result("what does not fit is left out", limited.skipped > 0 and limited.skipped_over_budget == limited.skipped, str(limited))
 	_tracer.view_flags = Effect.VIEW_MATCH
 	await _frames(4)
 	var counts := _match_counts(await _shot("budget"))
@@ -354,7 +623,9 @@ func _run_budget() -> void:
 		_finish()
 		return
 	counts = _match_counts(await _shot("budget_after"))
-	_result("and is traced once there is room", int(_tracer.stats().skipped) == 0 and counts.y + counts.z < 0.0005, "missed %.2f%%, %s" % [counts.y * 100.0, _tracer.stats()])
+	var restored := _tracer.stats()
+	_result("and is traced once there is room", restored.skipped == 0 and restored.skipped_over_budget == 0
+		and restored.skipped_total >= limited.skipped and counts.y + counts.z < 0.0005, "missed %.2f%%, %s" % [counts.y * 100.0, restored])
 	_finish()
 
 func _run_fallback() -> void:
@@ -364,6 +635,14 @@ func _run_fallback() -> void:
 	var reasons := []
 	_tracer.failed.connect(func(reason: String) -> void: reasons.append(reason))
 	_tracer.start(self, _camera, _environment, _sun)
+	if _fail == "textures" and await _traced(12):
+		var effect: Effect = _tracer._effect
+		effect.queue_layer(8, Image.create(effect.layer_size, effect.layer_size, true, Image.FORMAT_RGBA8).get_data())
+	if _fail == "grow" and await _traced(12):
+		var plane := PlaneMesh.new()
+		plane.subdivide_width = 260
+		plane.subdivide_depth = 260
+		_add_mesh(plane, _material(Color.WHITE), Vector3(0, -40, 0))
 	for i in 600:
 		await get_tree().process_frame
 		if not reasons.is_empty(): break
