@@ -160,6 +160,19 @@ func _packet(rd: RenderingDevice, helper: Mips, sampler: RID, image: Image, byte
 	rd.sync()
 	ok = ok and rd.texture_get_data(effect._albedo, 0) == dark and rd.texture_get_data(effect._albedo, 1)[first] == 188
 	ok = ok and rd.texture_get_data(effect._albedo, 8)[first] == 188
+	# A mask that gains a colour user later can reuse its base texels.
+	# A new unfiltered upload must still win over a pending promotion.
+	effect.queue_colour_mips(0)
+	effect.queue_colour_mips(1)
+	ops = effect._take_uploads()
+	effect.queue_layer(1, bytes)
+	ops.append_array(effect._take_uploads())
+	effect._apply_ops(ops)
+	rd.submit()
+	rd.sync()
+	var promoted := rd.texture_get_data(effect._albedo, 0)
+	ok = ok and promoted.slice(0, first) == dark.slice(0, first) and promoted[first] == 0
+	ok = ok and rd.texture_get_data(effect._albedo, 1) == bytes
 	rd.free_rid(effect._albedo)
 	return ok
 

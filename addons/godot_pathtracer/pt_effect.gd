@@ -391,16 +391,25 @@ func _take_uploads() -> Array:
 	return pending
 
 # Initial loads allocate in ascending order. Build the lookup only when
-# recycling starts, and replace payloads only in the unpublished batch.
-func _replace_upload(key: int, data: PackedByteArray, colour := false) -> bool:
+# recycling starts or a second use changes the role of a layer. Only
+# unpublished uploads can be replaced.
+func _upload_index(key: int) -> int:
 	if _pending_slots.is_empty():
 		for i in _pending_ops.size():
 			var op: Array = _pending_ops[i]
 			_pending_slots[(int(op[1]) << 1) | int(op[0] == "sheet")] = i
-	var at: int = _pending_slots.get_or_add(key, _pending_ops.size())
+	return _pending_slots.get_or_add(key, _pending_ops.size())
+
+func _replace_upload(key: int, data: PackedByteArray, colour := false) -> bool:
+	var at := _upload_index(key)
 	if at == _pending_ops.size(): return false
 	var pending: Array = _pending_ops[at]
-	pending[2] = data
+	if pending[0] == "colour_mips":
+		# The layer has been recycled since a request to filter it in place.
+		pending[0] = "layer"
+		pending.append(data)
+	else:
+		pending[2] = data
 	# Recycling may change a normal map to an albedo, or the reverse.
 	if colour and pending.size() == 3: pending.append(true)
 	elif not colour and pending.size() == 4: pending.resize(3)
@@ -423,6 +432,17 @@ func queue_layer(layer: int, data: PackedByteArray, colour := false) -> void:
 		_last_layer = layer
 	elif _replace_upload(layer << 1, data, colour): return
 	_pending_ops.append(["layer", layer, data, true] if colour else ["layer", layer, data])
+
+## A generated layer previously used only at level zero is now also used
+## as sRGB colour. Leave the base intact and avoid a second texture upload.
+func queue_colour_mips(layer: int) -> void:
+	if not linear_mips or _closed or state() == FAILED or layer < 0 or layer >= layers: return
+	var at := _upload_index(layer << 1)
+	if at == _pending_ops.size():
+		_pending_ops.append(["colour_mips", layer])
+	else:
+		var pending: Array = _pending_ops[at]
+		if pending.size() == 3: pending.append(true)
 
 ## `full`: everything, history included; otherwise the geometry only (every
 ## object must be sent again right after it).
@@ -913,6 +933,11 @@ func _apply_ops(ops: Array) -> void:
 			"reset":
 				_clear_scene(op[1])
 				limits_changed = true
+			"colour_mips":
+				var index: int = op[1]
+				if _mips != null and index >= 0 and index < _layer_storage:
+					if colours == null: colours = {}
+					colours[index] = true
 			"sheet", "layer":
 				var native: bool = op[0] == "sheet"
 				var index: int = op[1]

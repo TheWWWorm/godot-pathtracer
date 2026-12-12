@@ -331,6 +331,20 @@ func _colour_mips() -> bool:
 	effect.queue_layer(0, red)
 	effect.queue_sheet(1, blue)
 	if effect._take_uploads() != [["layer", 0, red], ["layer", 1, red, true], ["sheet", 1, blue]]: return false
+	effect.queue_colour_mips(1)
+	effect.queue_colour_mips(1)
+	effect.queue_sheet(1, red)
+	effect.queue_layer(0, blue)
+	effect.queue_colour_mips(0)
+	effect.queue_colour_mips(0)
+	if effect._take_uploads() != [["colour_mips", 1], ["sheet", 1, red], ["layer", 0, blue, true]]: return false
+	effect.queue_colour_mips(0)
+	effect.queue_layer(0, red)
+	effect.queue_colour_mips(1)
+	effect.queue_layer(1, blue, true)
+	effect.queue_colour_mips(-1)
+	effect.queue_colour_mips(2)
+	if effect._take_uploads() != [["layer", 0, red], ["layer", 1, blue, true]]: return false
 	var scene := Scene.new(effect)
 	var image := Image.create_empty(8, 8, false, Image.FORMAT_RGBA8)
 	image.fill(Color.WHITE)
@@ -350,6 +364,7 @@ func _colour_mips() -> bool:
 		var raw := Effect.new({"layer_size": 8}.merged(options, true))
 		var maps := Scene.new(raw)
 		maps.surface("plain", BoxMesh.new(), 0, look)
+		raw.queue_colour_mips(0)
 		var uploads := raw._take_uploads()
 		if raw._sources.has("mips") or uploads.size() != 1 or uploads[0].size() != 3: return false
 	# If there's no room for both versions, retain the original data mips.
