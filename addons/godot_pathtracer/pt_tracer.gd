@@ -100,6 +100,7 @@ var _lamps: Array[Light3D] = []   # local lights in submission order
 var _lamps_changed := true
 var _scanned := false
 var _check_materials := false
+var _arriving := {}   # mesh ids awaiting deferred registration
 var _waiting := []   # MeshInstance3Ds not looked at yet
 # Objects holding still, by the child of the root they are under: the GPU side
 # describes a branch again only when something in it starts or stops moving.
@@ -179,6 +180,7 @@ func stop() -> void:
 	_scanned = false
 	_check_materials = false
 	_waiting.clear()
+	_arriving.clear()
 	_branches.clear()
 	_branch_members.clear()
 	_groups = []
@@ -208,7 +210,9 @@ func update_cutout(node: MeshInstance3D) -> void:
 	if tracked == null:
 		# A pending node will be read in its current frame. An omitted
 		# mask can become visible again after its opacity changes.
-		if _scanned and _traceable(mask) and not _waiting.has(node) and not _skipped(node): refresh_materials()
+		if _scanned and not _arriving.has(node.get_instance_id()) and _traceable(mask) \
+				and not _waiting.has(node) and not _skipped(node):
+			refresh_materials()
 		return
 	if tracked.surfaces.size() != 1 or node.mesh == null \
 			or PtScene.mesh_version(node.mesh) != tracked.mesh_version or not _traceable(mask) \
@@ -336,10 +340,16 @@ func _process(_delta: float) -> void:
 # -- tracking -------------------------------------------------------------------
 
 func _on_node_added(node: Node) -> void:
-	if _scanned and is_instance_valid(_root) and _root.is_ancestor_of(node): _add.call_deferred(node, true)
+	if not (node is GeometryInstance3D or node is Light3D): return
+	if not _scanned or not is_instance_valid(_root) or not _root.is_ancestor_of(node): return
+	# A sprite can set up its first mask synchronously after add_child.
+	# Its deferred read will see that frame without refreshing the world.
+	if node is MeshInstance3D: _arriving[node.get_instance_id()] = true
+	_add.call_deferred(node, true)
 
 func _on_node_removed(node: Node) -> void:
 	var id := node.get_instance_id()
+	if node is MeshInstance3D: _arriving.erase(id)
 	# The supplied sun is tracked even outside the traced tree.
 	if _lights.erase(id):
 		_lamps_changed = true
@@ -362,7 +372,9 @@ func _add(node: Variant, deferred := false) -> void:
 		_contract.add_light(node)
 		return
 	if node is GeometryInstance3D: _contract.add_geometry(node)
-	if node is MeshInstance3D and not _objects.has(id): _waiting.append(node)
+	if node is MeshInstance3D:
+		_arriving.erase(id)
+		if not _objects.has(id): _waiting.append(node)
 
 # Takes the waiting meshes in, for so many milliseconds (0: all of them).
 func _read(time: float) -> void:
@@ -528,10 +540,10 @@ func _snapshot() -> Array:
 	var moving := []
 	if _object_list.is_empty(): _object_list = _objects.values()
 	for object: TrackedMesh in _object_list:
-		if not is_instance_valid(object.node):
+		var mi := object.node
+		if not is_instance_valid(mi):
 			_drop(object.id)
 			continue
-		var mi := object.node
 		# Remove a hidden instance once. Its transform, shadow mask and
 		# animation can all catch up together on the first visible frame.
 		if not mi.is_visible_in_tree():
@@ -543,19 +555,23 @@ func _snapshot() -> Array:
 				_changed_branches[object.branch] = true
 			object.still = -1
 			continue
+		# Most visible meshes already have a held instance. Check its
+		# live raster state before doing any work on the moving list.
+		var transform := mi.get_global_transform_interpolated()   # as the raster draws it
+		if object.held and not object.animated and transform == object.transform and mi.cast_shadow == object.shadow_mode: continue
+		var moved := transform != object.transform
+		var mode := mi.cast_shadow
 		# Games switch shadows on existing meshes. Only the instance mask
 		# changes, so a held branch can update without reloading geometry.
-		var changed_shadow := object.still < 0 or mi.cast_shadow != object.shadow_mode
-		if mi.cast_shadow != object.shadow_mode:
-			object.shadow_mode = mi.cast_shadow
+		var changed_shadow := object.still < 0 or mode != object.shadow_mode
+		if mode != object.shadow_mode:
+			object.shadow_mode = mode
 			var mask := _shadow_mask(object.shadow_mode)
 			for made: Array in object.surfaces:
 				if made[2] == Effect.RAY_GLASS or made[2] == mask: continue
 				made[2] = mask
 				if object.held: _changed_branches[object.branch] = true
 		if object.animated: _animate(object, mi)
-		var transform := mi.get_global_transform_interpolated()   # as the raster draws it
-		var moved := transform != object.transform
 		# The render thread compares transforms by list position. A held
 		# mesh or one shifted by a preceding departure needs a notification.
 		if changed_shadow or (moved and (object.held or (object.moving_at >= 0 and object.moving_at != moving.size()))):

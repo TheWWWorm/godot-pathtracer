@@ -123,6 +123,7 @@ func _run() -> void:
 	material.uv1_offset.x = 0.75
 	tracer.update_cutout(twin)
 	_check(tracer._check_materials and tracer._scene.take_ops().is_empty(), "a shared mask requests a safe material refresh")
+	await _arriving_cards()
 	_blocker_changes()
 	_lighting(world)
 	tracer._effect = null
@@ -159,6 +160,47 @@ func _lighting(world: Node3D) -> void:
 	_check(lamp.light_cull_mask == 3, "the lamp recovers its raster layer mask")
 	tracer._effect = null
 	tracer.free()
+
+func _arriving_cards() -> void:
+	var world := Node3D.new()
+	root.add_child(world)
+	var tracer := Tracer.new()
+	tracer._root = world
+	tracer._configure({"layers": 1, "layer_size": 64})
+	tracer._scanned = true
+	tracer._contract.apply(null)
+	node_added.connect(tracer._on_node_added)
+	node_removed.connect(tracer._on_node_removed)
+	var atlas := _atlas()
+	var card := _card(world, atlas)
+	var material := card.material_override as StandardMaterial3D
+	material.uv1_offset.x = 0.5
+	tracer.update_cutout(card)
+	_check(not tracer._check_materials, "the first mask frame does not refresh the world before deferred registration")
+	var gone := _card(world, atlas)
+	gone.free()
+	_check(tracer._arriving.keys() == [card.get_instance_id()], "departing before the deferred read releases the pending mask")
+	await process_frame
+	material.uv1_offset.x = 0.75
+	tracer.update_cutout(card)
+	_check(not tracer._check_materials and tracer._arriving.is_empty() and tracer._waiting == [card], "the waiting mask still needs only one read")
+	tracer._read(0.0)
+	var object: Tracer.TrackedMesh = tracer._objects[card.get_instance_id()]
+	_check(not tracer._materials_changed(object) and material.has_meta("pt_tagged"), "the first read picks up the latest frame and raster tag")
+	# A mask omitted by the first read can later become traceable.
+	var faint := _card(world, atlas)
+	faint.material_override.albedo_color.a = 0.0
+	await process_frame
+	tracer._read(0.0)
+	faint.material_override.albedo_color.a = 1.0
+	tracer.update_cutout(faint)
+	_check(tracer._check_materials, "an omitted mask still requests a refresh when it reappears")
+	node_added.disconnect(tracer._on_node_added)
+	node_removed.disconnect(tracer._on_node_removed)
+	tracer._contract.undo()
+	tracer._effect = null
+	tracer.free()
+	world.free()
 
 func _blocker_changes() -> void:
 	var world := Node3D.new()
