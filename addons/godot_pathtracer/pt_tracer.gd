@@ -76,7 +76,7 @@ class RigPose:
 class TrackedMesh:
 	var id: int
 	var node: MeshInstance3D
-	var mesh_id: int
+	var mesh_version: int
 	var surfaces: Array
 	var shadow_mode: GeometryInstance3D.ShadowCastingSetting
 	var branch: int
@@ -211,7 +211,7 @@ func update_cutout(node: MeshInstance3D) -> void:
 		if _scanned and _traceable(mask) and not _waiting.has(node) and not _skipped(node): refresh_materials()
 		return
 	if tracked.surfaces.size() != 1 or node.mesh == null \
-			or node.mesh.get_instance_id() != tracked.mesh_id or not _traceable(mask) \
+			or PtScene.mesh_version(node.mesh) != tracked.mesh_version or not _traceable(mask) \
 			or mask.transparency != BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR or mask.emission_enabled:
 		refresh_materials()
 		return
@@ -376,7 +376,7 @@ func _read(time: float) -> void:
 func _materials_changed(object: TrackedMesh) -> bool:
 	if not is_instance_valid(object.node): return true
 	var mi := object.node
-	if mi.mesh == null or mi.mesh.get_instance_id() != object.mesh_id or _skipped(mi): return true
+	if mi.mesh == null or PtScene.mesh_version(mi.mesh) != object.mesh_version or _skipped(mi): return true
 	var surfaces: Array = object.surfaces
 	var accepted := 0
 	for i in mi.mesh.get_surface_count():
@@ -405,14 +405,16 @@ func _take(mi: MeshInstance3D) -> void:
 	var dynamic := morphs or not binds.is_empty()
 	var surfaces := []   # [surface id, mesh surface, ray mask, material id, authored look hash]
 	var skinned := PackedInt64Array()
+	var version := 0
 	for i in mi.mesh.get_surface_count():
 		var material := mi.get_active_material(i) as BaseMaterial3D
 		if not _traceable(material): continue
+		if version == 0: version = PtScene.mesh_version(mi.mesh)
 		var look := PtScene.look_of(material)
 		var authored := PtScene.look_hash(look)
 		# A new instance can arrive after an in-place edit but before the
 		# other users of that resource have refreshed their old slots.
-		var key := "%d:%d:%d:%d" % [mi.mesh.get_instance_id(), i, material.get_instance_id(), authored]
+		var key := "%d:%d:%d:%d" % [version, i, material.get_instance_id(), authored]
 		if dynamic: key += ":%d" % id
 		var radiance := Color.BLACK
 		if look.has("emission_energy") and glowing_lights and _glow_count < mini(glow_limit, _glow_capacity) and _triangles(mi.mesh, i) <= GLOW_TRIANGLES:
@@ -436,7 +438,7 @@ func _take(mi: MeshInstance3D) -> void:
 	var object := TrackedMesh.new()
 	object.id = id
 	object.node = mi
-	object.mesh_id = mi.mesh.get_instance_id()
+	object.mesh_version = version
 	object.surfaces = surfaces
 	object.shadow_mode = shadow_mode
 	# After tracing has begun, a newly acquired caster is like one that

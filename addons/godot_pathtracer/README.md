@@ -43,7 +43,7 @@ does anything that cannot be traced.
     tracer.glowing_lights = false        # before start(): emissive surfaces light by chance only (noisier, faster)
     tracer.read_time = 6.0               # milliseconds a frame for reading new meshes, so that none stalls it long
     tracer.refresh_sky()                 # after changing the environment's sky
-    tracer.refresh_materials()           # after editing a material or replacing an override
+    tracer.refresh_materials()           # after editing a mesh, material or override
     tracer.update_cutout(sprite)         # after changing the atlas frame on an alpha-scissored mesh
     tracer.reset_history()               # after a cut to somewhere else
 

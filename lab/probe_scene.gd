@@ -211,6 +211,10 @@ func _run() -> void:
 		printerr("CHECK FAIL in-place texture refresh")
 		quit(1)
 		return
+	if not _mesh_refresh():
+		printerr("CHECK FAIL in-place mesh refresh or shared geometry")
+		quit(1)
+		return
 	if not _material_switch():
 		printerr("CHECK FAIL camera resumed with stale materials")
 		quit(1)
@@ -666,6 +670,57 @@ func _texture_refresh() -> bool:
 	ok = ok and uploads == 1 and cutout and tracer._scene.layer_count() == 1
 	ok = ok and old_colour == Color.RED and Scene.average(atlas) == Color.GREEN
 	ok = ok and old_finish.get_image().get_data()[1] == 255 and Scene.finish_texture(finish).get_image().get_data()[1] == 0
+	tracer.stop()
+	world.free()
+	return ok
+
+func _mesh_refresh() -> bool:
+	var world := Node3D.new()
+	root.add_child(world)
+	var camera := Camera3D.new()
+	world.add_child(camera)
+	camera.make_current()
+	var tracer := Tracer.new()
+	world.add_child(tracer)
+	tracer._root = world
+	tracer._camera = camera
+	tracer.read_time = 0
+	tracer._configure({})
+	tracer._effect._ready_state = Effect.READY
+	node_added.connect(tracer._on_node_added)
+	node_removed.connect(tracer._on_node_removed)
+	var box := BoxMesh.new()
+	var paint := StandardMaterial3D.new()
+	var users: Array[MeshInstance3D] = []
+	for i in 3:
+		var item := MeshInstance3D.new()
+		item.mesh = box
+		item.material_override = paint
+		users.append(item)
+		if i != 2: world.add_child(item)
+	tracer._process(0.0)
+	var old: int = tracer._objects[users[0].get_instance_id()].surfaces[0][0]
+	tracer._effect._ops = []
+	# A new instance can see the resized box before the older users are
+	# refreshed. It cannot safely acquire the old shared vertex data.
+	box.size = Vector3(3, 2, 1)
+	world.add_child(users[2])
+	tracer._take(users[2])
+	var fresh: int = tracer._objects[users[2].get_instance_id()].surfaces[0][0]
+	var ok := fresh != old and tracer._materials_changed(tracer._objects[users[0].get_instance_id()])
+	tracer.refresh_materials()
+	tracer._process(0.0)
+	var uploads := 0
+	for op: Array in tracer._effect._ops:
+		if op[0] == "define":
+			uploads += 1
+			ok = ok and op[1] == fresh and op[7].size == box.size
+	for item in users: ok = ok and tracer._objects[item.get_instance_id()].surfaces[0][0] == fresh
+	ok = ok and uploads == 1 and tracer._scene.surface_count() == 1
+	tracer._effect._ops = []
+	tracer.refresh_materials()
+	tracer._process(0.0)
+	ok = ok and tracer._effect._ops.is_empty()
 	tracer.stop()
 	world.free()
 	return ok

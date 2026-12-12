@@ -54,9 +54,10 @@ var _next_sheet := 0
 var _free_sheets: Array[int] = []
 var _sheet_codes := {}     # layer (from effect.layers on) -> what the shader takes for it
 var _layers_warned := false
-# Mesh instance id -> {surface: arrays}. Reading a mesh back stalls the frame,
+# Mesh instance id -> {version, surface: arrays}. Reading a mesh back stalls the frame,
 # so this outlives the scene: tracing switched off and on again reads nothing.
 static var _arrays_cache := {}
+static var _mesh_version := 0
 static var _arrays_sweep := 256   # how many meshes it may hold before the freed ones go
 static var _average_cache := {}
 static var _finish_cache := {}
@@ -298,16 +299,25 @@ func _define(key: String, arrays: Dictionary, look: Dictionary, dynamic: bool) -
 			_ops.append(["glow", id, glow[0], glow[1], glow[2]])
 	return id
 
-static func _arrays(mesh: Mesh, index: int) -> Dictionary:
+static func _cached_mesh(mesh: Mesh) -> Dictionary:
 	var id := mesh.get_instance_id()
 	if not _arrays_cache.has(id):
 		if _arrays_cache.size() >= _arrays_sweep:
 			for known: int in _arrays_cache.keys():
 				if not is_instance_id_valid(known): _arrays_cache.erase(known)
 			_arrays_sweep = maxi(256, _arrays_cache.size() * 2)
-		_arrays_cache[id] = {}
+		_mesh_version += 1
+		_arrays_cache[id] = {"version": _mesh_version}
 		mesh.changed.connect(_forget.bind(id), CONNECT_ONE_SHOT)
-	var surfaces: Dictionary = _arrays_cache[id]
+	return _arrays_cache[id]
+
+## All surfaces of a mesh share a version. An in-place change retires
+## that version even if another instance immediately reads the new mesh.
+static func mesh_version(mesh: Mesh) -> int:
+	return _cached_mesh(mesh).version
+
+static func _arrays(mesh: Mesh, index: int) -> Dictionary:
+	var surfaces := _cached_mesh(mesh)
 	if not surfaces.has(index): surfaces[index] = read_arrays(mesh, index)
 	return surfaces[index]
 

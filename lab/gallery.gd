@@ -1407,6 +1407,7 @@ func _check_shared_shadow() -> void:
 		var twin := _put(mesh, material, Vector3(1, 2, 1))
 		await _traced(48)
 		var blocker := _put(mesh, material, Vector3(1, 0, 1))
+		var recycled := _box_mesh(Vector3.ONE)
 		for change: String in ["arrival", "disable", "enable", "remove", "return", "recycle"]:
 			var blocks := change in ["arrival", "enable", "return"]
 			match change:
@@ -1417,7 +1418,7 @@ func _check_shared_shadow() -> void:
 				"recycle":
 					blocker.free()
 					twin.free()
-					_put(_box_mesh(Vector3.ONE), material, Vector3(1, 2, 1))
+					_put(recycled, material, Vector3(1, 2, 1))
 			await _traced(6)
 			var red := await _history_red("light")
 			var green := await _history_red("light", 1)
@@ -1431,6 +1432,11 @@ func _check_shared_shadow() -> void:
 				var low := await _history_red("sun")
 				var high := await _history_red("sun", 1)
 				_result("the last slot preserves full sun visibility and eight frames", low == 2047 and high == -800, str([low, high]))
+		recycled.size.y = 5.0
+		_tracer.refresh_materials()
+		await _traced(12)
+		var resized := await _history_red("light")
+		_result("a resized mesh casts its new shadow after refresh", resized < lit * 0.05, str([lit, resized]))
 	_tracer.stop()
 	_tracer.bounces = bounces
 	_sun.light_color = sun_colour
