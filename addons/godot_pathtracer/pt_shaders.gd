@@ -2439,8 +2439,7 @@ void add_shine(inout ShineFilter f, vec3 rgb, float w) {
 	f.weight += w;
 #if PT_SPEC_OUTLIERS
 	float l = dot(rgb, vec3(0.3, 0.6, 0.1));
-	// Reduced-resolution taps are already bounded above. Applying the
-	// discrete peak test there would make its footprint visible again.
+	// Stable cells limit the source texels before reconstruction below.
 	if ((PT_STABLE_CELLS == 0 || pt_scale() == 1) && w > 0.035) {
 		f.next_peak = max(f.next_peak, min(l, f.peak));
 		if (l > f.peak) {
@@ -2482,6 +2481,65 @@ bool shared_blur() {
 	return PT_SPECULAR_HISTORY != 0 && SPEC_BLUR_X == 1 && SPEC_BLUR_Y == 1;
 }
 
+#if PT_STABLE_CELLS && PT_SPEC_OUTLIERS && PT_SPECULAR_HISTORY && SPEC_BLUR_X == 1 && SPEC_BLUR_Y == 1
+#define PT_FILTER_STABLE_SHINE
+// A workgroup covers at most 4x4 lighting cells at reduced resolution.
+// One ring for reconstruction and one for detecting outliers fit in 8x8.
+shared vec4 shine_guide[64];
+shared float shine_luma[64];
+shared vec3 shine_rgb[64];
+#if PT_SEPARATE_SURFACES
+shared uint shine_mark[64];
+#endif
+
+ivec2 shine_origin() { return ivec2(gl_WorkGroupID.xy) * 8 / pt_scale() - 2; }
+
+// Limit each cell against its own neighbours, independent of the output
+// pixel. A diagonal highlight has the same support all the way to the
+// edge of its footprint, even where only one bright tap contributes.
+void prepare_shine() {
+	ivec2 pos = ivec2(gl_LocalInvocationID.xy);
+	int i = int(gl_LocalInvocationIndex);
+	ivec2 q = shine_origin() + pos;
+	bool inside = all(lessThan(uvec2(q), uvec2(pt_trace_size())));
+	shine_guide[i] = inside ? imageLoad(guide, q) : vec4(0.0);
+#if PT_SEPARATE_SURFACES
+	shine_mark[i] = inside ? imageLoad(cell_mark, q).r : 0u;
+#endif
+	vec3 rgb = inside ? imageLoad(specular, q).rgb : vec3(0.0);
+	float l = dot(rgb, vec3(0.3, 0.6, 0.1));
+	rgb /= 1.0 + l;
+	l /= 1.0 + l;
+	shine_luma[i] = l;
+	barrier();
+	vec4 g = shine_guide[i];
+	if (l > 0.01 && g.w > 0.0 && all(greaterThan(pos, ivec2(0))) && all(lessThan(pos, ivec2(7)))) {
+		float neighbour = 0.0, weight = 0.0;
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				int j = i + y * 8 + x;
+				vec4 other = shine_guide[j];
+				if (i == j || other.w == 0.0) continue;
+#if PT_SEPARATE_SURFACES
+				if (shine_mark[i] != shine_mark[j]) continue;
+#endif
+				// Quadratic kernel at the cell centre, excluding its own 9/16.
+				float depth = abs(other.w - g.w) / (0.01 * g.w + 0.02);
+				float w = pow(max(dot(other.xyz, g.xyz), 0.0), 16.0) * exp(-depth);
+				w *= x == 0 || y == 0 ? 6.0 / 64.0 : 1.0 / 64.0;
+				weight += w;
+				neighbour = max(neighbour, shine_luma[j] * smoothstep(0.0, 0.008, w));
+			}
+		}
+		// Fade the correction away where the surface itself is narrow.
+		float limit = 2.5 * neighbour + 0.01;
+		rgb *= 1.0 - max(1.0 - limit / l, 0.0) * smoothstep(0.04, 0.34, weight);
+	}
+	shine_rgb[i] = rgb;
+	barrier();
+}
+#endif
+
 // The lighting of a pixel whose cell lit another one: from the cells around
 // it, by how near they are and how like its surface theirs is.
 vec3 upsampled(ivec2 pixel, vec4 g, inout vec3 spec) {
@@ -2514,7 +2572,13 @@ vec3 upsampled(ivec2 pixel, vec4 g, inout vec3 spec) {
 #else
 				float sw = exp(-dot(away, away)) * (alignment * exp(-depth));
 #endif
+#ifdef PT_FILTER_STABLE_SHINE
+				ivec2 local = q - shine_origin();
+				shine.sum += shine_rgb[local.y * 8 + local.x] * sw;
+				shine.weight += sw;
+#else
 				add_shine(shine, imageLoad(specular, q).rgb, sw);
+#endif
 			}
 			float unlike = depth + 4.0 * (1.0 - cosine);
 			float w = max(1.2 - away.x, 0.0) * max(1.2 - away.y, 0.0) * exp(-unlike) * alignment;
@@ -2530,6 +2594,11 @@ vec3 upsampled(ivec2 pixel, vec4 g, inout vec3 spec) {
 void main() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = ivec2(frame.info.yz);
+#ifdef PT_FILTER_STABLE_SHINE
+	// All lanes, including off-screen lanes of partial groups, must meet
+	// the barriers before any pixel can take an early exit.
+	if (pt_scale() > 1 && (frame.info.w & 6u) == 0u) prepare_shine();
+#endif
 	if (pixel.x >= size.x || pixel.y >= size.y) return;
 	vec4 g = imageLoad(surface, pixel);
 	vec4 c = imageLoad(color, pixel);

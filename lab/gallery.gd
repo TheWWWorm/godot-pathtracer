@@ -180,9 +180,9 @@ bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out ve
 		_result("1/%d visits every edge pixel once per cycle" % scale, visits == expected, str(visits))
 
 	# Stable lighting samples the centre of the actual footprint even at a
-	# partial edge. Exercise the normal specular composite on this path.
+	# partial edge. Exercise the shared reflection tile with object marks.
 	probe.frames.clear()
-	setup.defines = "#define PT_STABLE_CELLS 1"
+	setup.defines = "#define PT_STABLE_CELLS 1\n#define PT_SEPARATE_SURFACES 1"
 	setup.specular = true
 	_tracer.resolution_scale = 4
 	if not await _trace(8, setup): return
@@ -466,13 +466,18 @@ vec3 pt_hook_sky(vec3 d, bool mirrored) {
 	_result("orthographic turn drops stale mirror light", bright > 0.8 and dark < 0.02, str([bright, dark]))
 	_tracer.stop()
 
-## An isolated bright sample must not bloom into a patch. An equally
-## bright one-pixel-wide line has support along its length and must survive.
+## Compare equally bright impulses and single-cell lines. The isolated
+## normal simulates a silhouette with no neighbours on the same surface.
 func _check_specular_noise() -> void:
 	await _clear(0.0, Color.BLACK)
 	_put(_box_mesh(Vector3(40, 20, 0.1)), _material(Color.WHITE), Vector3(0, 0, -4))
 	_look(Vector3.ZERO, Vector3.FORWARD)
-	if not await _trace(12, {"hooks": """
+	var hooks := """
+ivec2 test_cell() { return PT_PIXEL / pt_scale() - pt_trace_size() / 2; }
+#define PT_HOOK_SURFACE
+void pt_hook_surface(inout PtSurface s) {
+	if (test_cell() == ivec2(6, 0)) s.normal = vec3(1.0, 0.0, 0.0);
+}
 #define PT_HOOK_SHADE
 bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light) {
 	light = vec3(0.0);
@@ -480,19 +485,51 @@ bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out ve
 }
 #define PT_HOOK_SHINE
 vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state) {
-	ivec2 d = PT_PIXEL - ivec2(frame.info.yz) / 2;
-	return vec3(d == ivec2(0) || d.x == 12 ? 8.0 : 0.0);
+	ivec2 d = test_cell();
+	bool line = d.x == 12 || d.y == -12 || d.x + d.y == -12 || d.x - d.y == -24;
+	return vec3(d == ivec2(0) || d == ivec2(6, 0) || line ? 8.0 : 0.0);
 }
-"""}): return
-	var image := await _shot("specular_support")
-	var at := image.get_size() / 2
-	var impulse := image.get_pixelv(at).r
-	var line := image.get_pixelv(at + Vector2i(12, 0)).r
-	var raw := await _history_red()
-	_result("isolated shine is limited in the composite", impulse < 0.12, str(impulse))
-	_result("a narrow coherent highlight survives", line > 0.8, str(line))
-	_result("specular history stays unclipped", absf(raw - 8.0) < 0.01, str(raw))
+"""
+	var stable := "#define PT_STABLE_CELLS 1"
+	var unfiltered := {}
+	_tracer.resolution_scale = 2
+	if not await _trace(12, {"hooks": hooks, "defines": stable + "\n#define PT_SPEC_OUTLIERS 0"}): return
+	for scale: int in [2, 3, 4]:
+		_tracer.resolution_scale = scale
+		if not await _traced(8): return
+		unfiltered[scale] = await _shot("specular_unlimited_%d" % scale)
 	_tracer.stop()
+	_tracer.resolution_scale = 1
+	if not await _trace(12, {"hooks": hooks, "defines": stable}): return
+	for scale: int in [1, 2, 3, 4]:
+		_tracer.resolution_scale = scale
+		if not await _traced(8): return
+		var image := await _shot("specular_support_%d" % scale)
+		var cells := (image.get_size() + Vector2i.ONE * (scale - 1)) / scale
+		var at := cells / 2 * scale + Vector2i.ONE * (scale / 2)
+		var impulse := image.get_pixelv(at).r
+		var silhouette := image.get_pixelv(at + Vector2i(6, 0) * scale).r
+		var lines := []
+		var error := 0.0
+		for offset: Vector2i in [Vector2i(12, 0), Vector2i(6, -12), Vector2i(-12, 0), Vector2i(-24, 0)]:
+			var centre := at + offset * scale
+			lines.append(image.get_pixelv(centre).r)
+			if scale > 1:
+				# Check the shoulders too. A diagonal can have only one
+				# contributing tap at the fringe of the reconstruction.
+				var area := Rect2i(centre, Vector2i.ONE).grow(2 * scale)
+				error = maxf(error, _difference_in(image, unfiltered[scale], area))
+		var raw := await _history_red()
+		if scale > 1:
+			var glint: float = unfiltered[scale].get_pixelv(at).r
+			_result("the outlier filter can be disabled at 1/%d" % scale, glint > 0.8, str(glint))
+			_result("highlight profiles are intact at 1/%d" % scale, error < 0.5, "%.3f of 255" % error)
+		_result("isolated shine is limited at 1/%d" % scale, impulse < 0.12, str(impulse))
+		_result("narrow highlights survive at 1/%d" % scale, lines.min() > 0.8, str(lines))
+		_result("a silhouette keeps its shine at 1/%d" % scale, silhouette > 0.8, str(silhouette))
+		_result("specular history stays unclipped at 1/%d" % scale, absf(raw - 8.0) < 0.01, str(raw))
+	_tracer.stop()
+	_tracer.resolution_scale = 1
 
 # The mirror sees a lit panel behind the camera. Red/green come from the
 # one-light estimator, blue from emission. Only the former should be bounded.
