@@ -63,6 +63,13 @@ The probe checks layer reuse, array growth and preservation of data, alpha
 and untouched mip levels. The gallery measures the light returned by a
 black and white texture used for both colour and data.
 
+To compare the lighting filter with a scalar reference, run
+
+    godot --path . --script res://lab/probe_filter.gd
+
+This checks all four smoothing passes, including the switch from spatial
+to temporal variance, thin images, partial workgroups and surface boundaries.
+
 To time a change fairly on a busy graphics card, put one side of it behind a
 macro and let the lab time both by turns:
 

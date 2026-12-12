@@ -2278,44 +2278,138 @@ float alike(vec4 a, vec4 b, float reach) {
 	return facing32(a.xyz, b.xyz) * exp(-abs(a.w - b.w) / (0.01 * b.w * reach + 0.02));
 }
 
-// How much a pixel's brightness still wavers (variance of the average), by its history.
-float noise(ivec2 pixel, vec4 center) {
-	float l = dot(center.rgb, LUMINANCE);
-	return max(imageLoad(sun, pixel).a - l * l, 0.0) / max(center.a, 1.0);
+// Stage an 8x8 workgroup and a border two pixels wide. Clamp border
+// reads for the variance cross. Set out-of-image depth to zero so the
+// spatial variance estimate and the 13-tap diamond skip those pixels.
+// The two full-precision moments and two RGBA16F values cost 24 bytes
+// per entry (3456 bytes for this tile, plus 576 with surface marks).
+const int TILE_WIDTH = 12;
+const int TILE_PIXELS = TILE_WIDTH * TILE_WIDTH;
+shared vec2 tile_moments[TILE_PIXELS];
+#if PT_SEPARATE_SURFACES
+shared uint tile_marks[TILE_PIXELS];
+#endif
+// Sources and guides already arrive as RGBA16F.
+shared uvec2 tile_guides[TILE_PIXELS];
+shared uvec2 tile_colours[TILE_PIXELS];
+vec4 tile_guide(int i) { return vec4(unpackHalf2x16(tile_guides[i].x), unpackHalf2x16(tile_guides[i].y)); }
+vec4 tile_colour(int i) { return vec4(unpackHalf2x16(tile_colours[i].x), unpackHalf2x16(tile_colours[i].y)); }
+void save_tile(int i, vec4 g, vec4 c) {
+	tile_guides[i] = uvec2(packHalf2x16(g.xy), packHalf2x16(g.zw));
+	tile_colours[i] = uvec2(packHalf2x16(c.xy), packHalf2x16(c.zw));
 }
 
-void noise_tap(int x, int row, ivec2 pixel, int width, vec4 g, inout float m1, inout float m2, inout float total) {
-	int col = pixel.x + x;
-	ivec2 q = ivec2(clamp(col, 0, width - 1), row);
-	vec4 gq = imageLoad(guide, q);
-	vec3 rgb = imageLoad(source, q).rgb;
-	float moment = imageLoad(sun, q).a;
+void stage_pixel(ivec2 base, ivec2 size, int i) {
+	ivec2 at = base + ivec2(i % TILE_WIDTH, i / TILE_WIDTH);
+	ivec2 q = clamp(at, ivec2(0), size - 1);
+	vec4 g = imageLoad(guide, q), c = imageLoad(source, q);
+	vec2 m = vec2(dot(c.rgb, LUMINANCE), imageLoad(sun, q).a);
+#if PT_SEPARATE_SURFACES
+	tile_marks[i] = imageLoad(mark, q).r;
+#endif
+	if (at != q) g.w = 0.0;
+	save_tile(i, g, c);
+	tile_moments[i] = m;
+}
+
+bool same_tile_mark(int a, int b) {
+#if PT_SEPARATE_SURFACES
+	return tile_marks[a] == tile_marks[b];
+#else
+	return true;
+#endif
+}
+
+void near_moments(int i, int j, vec4 g, inout float m1, inout float m2, inout float total) {
+	vec4 gq = tile_guide(j);
+	vec2 v = tile_moments[j];
 	float w = alike(gq, g, 2.0);
-	if (uint(col) >= uint(width) || (x == 0 && row == pixel.y) || gq.w == 0.0 || !together(pixel, q)) w = 0.0;
-	m1 += dot(rgb, LUMINANCE) * w;
-	m2 += moment * w;
+	if (gq.w == 0.0 || !same_tile_mark(i, j)) w = 0.0;
+	m1 += v.x * w;
+	m2 += v.y * w;
 	total += w;
 }
 
-// The same where the history is too short to tell: from the pixels around.
-float noise_around(ivec2 pixel, ivec2 size, vec4 g, vec4 center) {
-	float m1 = dot(center.rgb, LUMINANCE), m2 = imageLoad(sun, pixel).a, total = 1.0;
-	// Issue a row of independent loads at a time. The centre has already
-	// contributed, and clamped addresses outside the picture carry no weight.
+float noise_around(int i, vec4 g, vec4 center) {
+	float m1 = tile_moments[i].x, m2 = tile_moments[i].y, total = 1.0;
 	for (int y = -2; y <= 2; y++) {
-		int row = pixel.y + y;
-		if (uint(row) >= uint(size.y)) continue;
-#define PT_NOISE_TAP(dx) noise_tap(dx, row, pixel, size.x, g, m1, m2, total)
-		PT_NOISE_TAP(-2); PT_NOISE_TAP(-1); PT_NOISE_TAP(0); PT_NOISE_TAP(1); PT_NOISE_TAP(2);
-#undef PT_NOISE_TAP
+		int row = i + y * TILE_WIDTH;
+#define PT_NEAR(dx) near_moments(i, row + (dx), g, m1, m2, total)
+		PT_NEAR(-2); PT_NEAR(-1); if (y != 0) PT_NEAR(0); PT_NEAR(1); PT_NEAR(2);
+#undef PT_NEAR
 	}
 	m1 /= total;
 	return max(m2 / total - m1 * m1, 0.0) / max(center.a, 1.0);
 }
 
+float tile_noise(int i, float history) {
+	vec2 v = tile_moments[i];
+	return max(v.y - v.x * v.x, 0.0) / max(history, 1.0);
+}
+
+void first_tap(int x, int y, int i, vec4 g, float l, float per_depth, float per_light, float own,
+		inout vec3 sum, inout float spread, inout float total) {
+	int j = i + (TILE_WIDTH * y + x);
+	vec4 gq = tile_guide(j);
+	vec4 c = tile_colour(j);
+	float w = KERNEL[abs(x)] * KERNEL[abs(y)] * facing32(gq.xyz, g.xyz)
+		* exp(-abs(gq.w - g.w) * per_depth - abs(tile_moments[j].x - l) * per_light);
+	if (gq.w == 0.0 || !same_tile_mark(i, j)) w = 0.0;
+	sum += c.rgb * w;
+	spread += w * w * own;
+	total += w;
+}
+
+void first_pass() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = pt_trace_size();
+	ivec2 base = ivec2(gl_WorkGroupID.xy) * 8 - 2;
+	int lane = int(gl_LocalInvocationIndex);
+	// The edge workgroups need all 64 lanes to fill the tile, including
+	// lanes whose output pixels fall outside the image.
+	stage_pixel(base, size, lane);
+	stage_pixel(base, size, lane + 64);
+	if (lane < 16) stage_pixel(base, size, lane + 128);
+	barrier();
+	if (pixel.x >= size.x || pixel.y >= size.y) return;
+	int i = (int(gl_LocalInvocationID.y) + 2) * TILE_WIDTH + int(gl_LocalInvocationID.x) + 2;
+	vec4 g = tile_guide(i), center = tile_colour(i);
+	if (g.w == 0.0) {
+		imageStore(target, pixel, vec4(center.rgb, -1.0));
+		return;
+	}
+	float l = tile_moments[i].x;
+	float wavering, own;
+	if (center.a < 6.0) {
+		own = noise_around(i, g, center);
+		wavering = own;
+	} else {
+		float n = tile_colour(i - TILE_WIDTH).a, w = tile_colour(i - 1).a;
+		float e = tile_colour(i + 1).a, s = tile_colour(i + TILE_WIDTH).a;
+		float up = tile_noise(i - TILE_WIDTH, n), left = tile_noise(i - 1, w);
+		float right = tile_noise(i + 1, e), down = tile_noise(i + TILE_WIDTH, s);
+		own = tile_noise(i, center.a);
+		wavering = (n >= 1.0 ? up : 0.0) + (w >= 1.0 ? left : 0.0) + 2.0 * own
+			+ (e >= 1.0 ? right : 0.0) + (s >= 1.0 ? down : 0.0);
+		wavering /= 2.0 + float(n >= 1.0) + float(w >= 1.0) + float(e >= 1.0) + float(s >= 1.0);
+	}
+	float sigma = FILTER_STRENGTH * sqrt(wavering) + 0.01 * (l + 0.02);
+	float per_light = 1.0 / sigma, per_depth = 1.0 / (0.01 * g.w + 0.02);
+	vec3 sum = vec3(0.0);
+	float total = 0.0, spread = 0.0;
+#define PT_FIRST(x,y) first_tap(x,y, i, g, l, per_depth, per_light, own, sum, spread, total)
+	PT_FIRST(0,-2);
+	PT_FIRST(-1,-1); PT_FIRST(0,-1); PT_FIRST(1,-1);
+	PT_FIRST(-2,0); PT_FIRST(-1,0); PT_FIRST(0,0); PT_FIRST(1,0); PT_FIRST(2,0);
+	PT_FIRST(-1,1); PT_FIRST(0,1); PT_FIRST(1,1);
+	PT_FIRST(0,2);
+#undef PT_FIRST
+	imageStore(target, pixel, total > 1e-4 ? vec4(sum / total, spread / (total * total)) : vec4(center.rgb, own));
+}
+
 // Keep all lanes fetching together. Clamp addresses for safe image loads,
 // then exclude out-of-bounds samples from both the sum and normalization.
-void filter_tap(ivec2 d, ivec2 pixel, ivec2 size, vec4 g, vec4 center, float l, float per_depth, float per_light, float own,
+void filter_tap(ivec2 d, ivec2 pixel, ivec2 size, vec4 g, vec4 center, float l, float per_depth, float per_light,
 		inout vec3 sum, inout float spread, inout float total) {
 	ivec2 q = pixel + d * push.step;
 	bool inside = all(lessThan(uvec2(q), uvec2(size)));
@@ -2326,11 +2420,11 @@ void filter_tap(ivec2 d, ivec2 pixel, ivec2 size, vec4 g, vec4 center, float l, 
 		* exp(-abs(gq.w - g.w) * per_depth - abs(dot(c.rgb, LUMINANCE) - l) * per_light);
 	if (!inside || gq.w == 0.0 || !together(pixel, q)) w = 0.0;
 	sum += c.rgb * w;
-	spread += w * w * (push.first != 0 ? own : c.a);
+	spread += w * w * c.a;
 	total += w;
 }
 
-void main() {
+void later_pass() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = pt_trace_size();
 	if (pixel.x >= size.x || pixel.y >= size.y) return;
@@ -2341,54 +2435,34 @@ void main() {
 		return;
 	}
 	float l = dot(center.rgb, LUMINANCE);
-	float wavering = 0.0, around = 0.0, own = 0.0;
-	if (push.first == 0) {
-		// Later passes carry variance in alpha. The cross always samples
-		// adjacent pixels, with duplicate edge taps and negative holes.
-		float up = imageLoad(source, ivec2(pixel.x, max(pixel.y - 1, 0))).a;
-		float left = imageLoad(source, ivec2(max(pixel.x - 1, 0), pixel.y)).a;
-		float right = imageLoad(source, ivec2(min(pixel.x + 1, size.x - 1), pixel.y)).a;
-		float down = imageLoad(source, ivec2(pixel.x, min(pixel.y + 1, size.y - 1))).a;
-		own = center.a;
-		wavering = max(up, 0.0) + max(left, 0.0) + 2.0 * own + max(right, 0.0) + max(down, 0.0);
-		around = 2.0 + float(up >= 0.0) + float(left >= 0.0) + float(right >= 0.0) + float(down >= 0.0);
-		wavering /= around;
-	} else if (center.a < 6.0) {
-		own = noise_around(pixel, size, g, center);
-		wavering = own;
-	} else {
-		// The noise at a pixel is itself noisy: average it over its neighbours.
-		for (int y = -1; y <= 1; y++) {
-			for (int x = -1; x <= 1; x++) {
-				if (x != 0 && y != 0) continue;
-				ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
-				vec4 cq = imageLoad(source, q);
-				if (cq.a < 1.0) continue;
-				float seen = noise(q, cq);
-				if (x == 0 && y == 0) own = seen;
-				float w = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
-				wavering += seen * w;
-				around += w;
-			}
-		}
-		wavering /= max(around, 1.0);
-	}
+	// Later passes carry variance in alpha. The cross always samples
+	// adjacent pixels, with duplicate edge taps and negative holes.
+	float up = imageLoad(source, ivec2(pixel.x, max(pixel.y - 1, 0))).a;
+	float left = imageLoad(source, ivec2(max(pixel.x - 1, 0), pixel.y)).a;
+	float right = imageLoad(source, ivec2(min(pixel.x + 1, size.x - 1), pixel.y)).a;
+	float down = imageLoad(source, ivec2(pixel.x, min(pixel.y + 1, size.y - 1))).a;
+	float own = center.a;
+	float wavering = max(up, 0.0) + max(left, 0.0) + 2.0 * own + max(right, 0.0) + max(down, 0.0);
+	float around = 2.0 + float(up >= 0.0) + float(left >= 0.0) + float(right >= 0.0) + float(down >= 0.0);
+	wavering /= around;
 	float sigma = FILTER_STRENGTH * sqrt(wavering) + 0.01 * (l + 0.02);
 	float per_light = 1.0 / sigma, per_depth = 1.0 / (0.01 * g.w * float(push.step) + 0.02);
 	vec3 sum = vec3(0.0);
 	float total = 0.0, spread = 0.0;
-	// A 13-point diamond on the first pass, then its inner 3x3 square.
+	// Only the inner 3x3 square is needed on later passes.
 	// Fixed offsets let the compiler issue independent loads together.
-#define PT_TAP(x,y) filter_tap(ivec2(x,y), pixel, size, g, center, l, per_depth, per_light, own, sum, spread, total)
-	if (push.first != 0) PT_TAP(0,-2);
+#define PT_TAP(x,y) filter_tap(ivec2(x,y), pixel, size, g, center, l, per_depth, per_light, sum, spread, total)
 	PT_TAP(-1,-1); PT_TAP(0,-1); PT_TAP(1,-1);
-	if (push.first != 0) PT_TAP(-2,0);
 	PT_TAP(-1,0); PT_TAP(0,0); PT_TAP(1,0);
-	if (push.first != 0) PT_TAP(2,0);
 	PT_TAP(-1,1); PT_TAP(0,1); PT_TAP(1,1);
-	if (push.first != 0) PT_TAP(0,2);
 #undef PT_TAP
 	imageStore(target, pixel, total > 1e-4 ? vec4(sum / total, spread / (total * total)) : vec4(center.rgb, own));
+}
+
+void main() {
+	// Uniform push constant: every invocation reaches the staging barrier.
+	if (push.first != 0) first_pass();
+	else later_pass();
 }
 """
 
