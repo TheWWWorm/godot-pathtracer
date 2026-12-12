@@ -623,8 +623,14 @@ static func _texture_changed(id: int) -> void:
 
 ## For the standard collector's material refresh. Each revision only goes up.
 static func look_hash(look: Dictionary) -> int:
-	return look.hash() + _texture_revision(look.get("texture")) + _texture_revision(look.get("emission_texture")) \
-		+ _texture_revision(look.get("finish_texture")) + _texture_revision(look.get("normal_texture"))
+	return look.hash() + look_revision(look)
+
+static func look_revision(look: Dictionary) -> int:
+	var revision := _texture_revision(look.get("texture"))
+	if look.has("emission_texture"): revision += _texture_revision(look.emission_texture)
+	if look.has("finish_texture"): revision += _texture_revision(look.finish_texture)
+	if look.has("normal_texture"): revision += _texture_revision(look.normal_texture)
+	return revision
 
 func _colour_mips(look: Dictionary) -> bool:
 	# Masked cards sample their base level to avoid colour from rejected texels.

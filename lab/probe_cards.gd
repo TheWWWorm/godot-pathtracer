@@ -91,6 +91,18 @@ func _run() -> void:
 	full = tracer._scene.take_ops()
 	_check(full.size() == 1 and full[0][0] == "material" and tracer._effect._take_uploads().size() == 1,
 		"same-resource revisions refresh the mask")
+	material.normal_enabled = true
+	material.normal_texture = _atlas()
+	tracer.update_cutout(card)
+	tracer._scene.take_ops()
+	tracer._effect._take_uploads()
+	material.uv1_offset.y = 0.5
+	material.normal_texture.emit_changed()
+	tracer.update_cutout(card)
+	full = tracer._scene.take_ops()
+	_check(full.size() == 1 and full[0][0] == "material" and full[0][2].decode_float(60) == 0.5 \
+		and tracer._effect._take_uploads().size() == 1, "a coincident UV edit cannot hide a normal-map revision")
+	material.normal_enabled = false
 	# A late instance can request the original key after the first one
 	# animated. It must not acquire the now private slot.
 	var twin := _card(world, atlas)

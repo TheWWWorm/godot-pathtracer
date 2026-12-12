@@ -224,15 +224,17 @@ func update_cutout(node: MeshInstance3D) -> void:
 	if look.has("glass"):
 		refresh_materials()
 		return
-	var authored := PtScene.look_hash(look)
+	var revision := PtScene.look_revision(look)
+	var authored := look.hash() + revision
 	if surface[4] == authored: return
 	var uv_only := false
 	if tracked.cutout == null:
 		if not _scene.make_private(surface[0]):
 			refresh_materials()
 			return
-	elif PtScene.look_hash(tracked.cutout) == surface[4]:
-		# Compare the rest of the material, including texture revisions.
+	elif tracked.cutout.hash() + revision == surface[4]:
+		# A UV-only edit requires the previous texture revisions. The
+		# dictionary comparison below also checks the resource identities.
 		tracked.cutout.uv_scale = look.uv_scale
 		tracked.cutout.uv_offset = look.uv_offset
 		uv_only = tracked.cutout == look
@@ -431,7 +433,7 @@ func _take(mi: MeshInstance3D) -> void:
 			if not _glows.has(id): _glows[id] = []
 			_glows[id].append([made, radiance, PtScene.glow_reach(radiance, area)])   # (as big as it is now)
 			_glow_count += 1
-		surfaces.append([made, i, Effect.RAY_GLASS if Contract.is_glass(material) else mask, material.get_instance_id(), authored])
+		surfaces.append([made, i, Effect.RAY_GLASS if look.has("glass") else mask, material.get_instance_id(), authored])
 		# A rigid surface shares the mesh, but not the other surfaces' weights.
 		if not binds.is_empty() and _scene.skin(made, mi.mesh, i, binds.size()): skinned.append(made)
 	if surfaces.is_empty(): return
