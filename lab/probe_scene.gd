@@ -207,6 +207,10 @@ func _run() -> void:
 		printerr("CHECK FAIL colour mips, shared data maps or recycled layer role")
 		quit(1)
 		return
+	if not _layer_reduction():
+		printerr("CHECK FAIL layer reduction changed a mask, nearest map or mip footprint")
+		quit(1)
+		return
 	if not _texture_refresh() or not _texture_storage() or not _texture_replacement() or not _texture_overflow():
 		printerr("CHECK FAIL in-place texture refresh")
 		quit(1)
@@ -390,6 +394,34 @@ func _colour_mips() -> bool:
 		if cache.layer_count() != 0 or not cache._layers.is_empty(): return false
 		cache.surface("mask", BoxMesh.new(), 0, {"texture": source, "cutoff": 0.5})
 		if small._take_uploads()[0].size() != 3: return false
+	return true
+
+func _layer_reduction() -> bool:
+	# Width, height, alpha, nearest, colour.
+	for test: Array in [[16, 16, false, false, true], [32, 32, false, false, true], [24, 24, false, false, true], [19, 19, false, false, true],
+			[16, 32, false, false, true], [16, 16, true, false, true], [16, 16, false, true, true], [16, 16, false, false, false]]:
+		var source := CountedMap.new()
+		source.pixels = Image.create_empty(test[0], test[1], true, Image.FORMAT_RGBA8)
+		# Deliberately leave stale lower mips under an asymmetric pattern.
+		for y in test[1]:
+			for x in test[0]:
+				source.pixels.set_pixel(x, y, Color8(x * 35 % 256, y * 71 % 256, 200, 0 if test[2] and x == 3 else 255))
+		var expected: Image = source.pixels.duplicate()
+		expected.clear_mipmaps()
+		if test[3]:
+			expected.resize(8, 8, Image.INTERPOLATE_NEAREST)
+		elif test[2] or test[0] != test[1] or test[0] not in [16, 32]:
+			expected.resize(8, 8, Image.INTERPOLATE_LANCZOS)
+		else:
+			expected.generate_mipmaps()
+			var level := 1 if test[0] == 16 else 2
+			expected = Image.create_from_data(8, 8, false, Image.FORMAT_RGBA8,
+					expected.get_data().slice(expected.get_mipmap_offset(level), expected.get_mipmap_offset(level + 1)))
+		expected.generate_mipmaps()
+		var effect := Effect.new({"layer_size": 8, "nearest": test[3]})
+		var scene := Scene.new(effect)
+		if scene._layer(source, false, [], null, test[4] and effect.linear_mips) != [0, test[2]]: return false
+		if effect._take_uploads()[0][2] != expected.get_data() or not source.pixels.has_mipmaps(): return false
 	return true
 
 func _texture_storage() -> bool:

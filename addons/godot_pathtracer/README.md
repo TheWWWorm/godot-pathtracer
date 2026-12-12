@@ -127,6 +127,11 @@ surface appends its jobs and writes only that surface's UVs.
 The texture arrays start with a 1×1 placeholder each. The first upload
 allocates at least eight ordinary layers or one native sheet, subject to
 the configured limits. Arrays grow in powers of two up to those limits.
+To fit an opaque square texture into a smaller layer, the standard collector
+uses box filtering for exact powers of two. It starts at the original base
+level. Textures with transparency and other resize ratios use Lanczos.
+Nearest sampling keeps its own resize filter.
+
 Existing maps and mip levels stay on the GPU during growth. The old and
 new arrays briefly coexist. `layer_storage` and `sheet_storage` in
 `tracer.stats()` give allocated counts excluding placeholders.

@@ -693,7 +693,7 @@ func _layer(texture: Texture2D, native := false, before := [], prepared: Image =
 					if not filtered:
 						var raw := _plain(texture)
 						if raw == null: return [-1, false]
-						_upload_layer(index, raw, false)
+						_upload_layer(index, raw, false, existing[1])
 						_layers.erase(other)
 						_layers[key] = existing
 						_layer_textures[index] = key
@@ -716,14 +716,25 @@ func _layer(texture: Texture2D, native := false, before := [], prepared: Image =
 		else:
 			layer = _next_layer
 			_next_layer += 1
-		_upload_layer(layer, image, filtered)
+		_upload_layer(layer, image, filtered, alpha)
 	_layers[key] = [layer, alpha]
 	_layer_textures[layer] = key
 	_layer_users[layer] = 1
 	return [layer, alpha]
 
-func _upload_layer(layer: int, image: Image, filtered: bool) -> void:
-	image.resize(_effect.layer_size, _effect.layer_size, Image.INTERPOLATE_NEAREST if _effect.nearest_texels else Image.INTERPOLATE_LANCZOS)
+func _upload_layer(layer: int, image: Image, filtered: bool, alpha: bool) -> void:
+	var side := _effect.layer_size
+	var width := image.get_width()
+	var ratio := width / side if side > 0 else 0
+	# Exact halvings match Godot's box-filtered mip footprints. Start
+	# from level zero, never from potentially custom or stale lower mips.
+	if not alpha and not _effect.nearest_texels and width == image.get_height() \
+			and ratio > 1 and width == side * ratio and nearest_po2(ratio) == ratio:
+		while ratio > 1:
+			image.shrink_x2()
+			ratio >>= 1
+	else:
+		image.resize(side, side, Image.INTERPOLATE_NEAREST if _effect.nearest_texels else Image.INTERPOLATE_LANCZOS)
 	image.generate_mipmaps()
 	_effect.queue_layer(layer, image.get_data(), filtered)
 
