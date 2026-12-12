@@ -139,6 +139,10 @@ Then put it in a game, and check the game before committing there:
 
     python tools/vendor.py path/to/game
 
+The installer keeps the game's existing script UIDs and checks for local
+source changes before replacing the addon. Run `python tools/test_vendor.py`
+to check an upgrade and rollback in a temporary project.
+
 ## Licence
 
 Apache-2.0. The tracer began in Demiurges.
