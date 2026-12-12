@@ -21,6 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # name, arguments for the lab
 CHECKS = [
     ("scene cache and skinning", ["--script", "res://lab/probe_scene.gd"]),
+    ("animated sprite masks", ["--script", "res://lab/probe_cards.gd"]),
     ("GPU skinning", ["--script", "res://lab/probe_skin.gd"]),
     ("geometry streaming", ["--script", "res://lab/probe_expand.gd"]),
     ("lamp grid", ["--script", "res://lab/probe_grid.gd"]),

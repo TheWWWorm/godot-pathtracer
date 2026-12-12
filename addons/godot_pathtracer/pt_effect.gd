@@ -37,6 +37,8 @@ extends CompositorEffect
 ##        float32 xyz, count, uint32, float32 xy bytes; dynamic: it will be posed;
 ##        box (optional): the AABB it stays in, for frame.reach
 ##   ["material", id, record]                pt_scene.gd record()
+##   ["uv", id, bytes]                       the slot's vec4 atlas scale and offset
+##   ["stir", id]                            a shadow caster appeared, moved or disappeared
 ##   ["pose", id, positions]                 new vertex positions (empty: only
 ##                                           run the deform hook again)
 ##   ["glow", id, alias table, area, bounds] it lights its surroundings, see
@@ -905,6 +907,9 @@ func _apply_ops(ops: Array) -> void:
 				limits_changed = true
 				if _ready_state == FAILED: return
 			"material": _update_material(op[1], op[2])
+			"uv": _update_uv(op[1], op[2])
+			"stir":
+				if _slots.has(op[1]): _stir(op[1])
 			"pose": _pose(op[1], op[2])
 			"deform": _deform(op[1], op[2])
 			"glow":
@@ -920,7 +925,7 @@ func _apply_ops(ops: Array) -> void:
 			"bones": _bones(op[1], op[2])
 			"free":
 				limits_changed = true
-				if _free_slot(op[1]): _capacity_released = true
+				if _free_slot(op[1], true): _capacity_released = true
 				_skipped.erase(op[1])
 				_capacity_skips.erase(op[1])
 	# Something went: does anything left out fit now?
@@ -1015,7 +1020,7 @@ func _grow_geometry(vertices: int, corners: int) -> bool:
 
 func _define(op: Array) -> void:
 	var id: int = op[1]
-	if _free_slot(id): _capacity_released = true
+	if _free_slot(id, true): _capacity_released = true
 	_skipped.erase(id)
 	_capacity_skips.erase(id)
 	var positions: PackedByteArray = op[2]
@@ -1039,7 +1044,11 @@ func _define(op: Array) -> void:
 		if not _grow_geometry(vertex + vertices, corner + corners):
 			_fail("could not grow the geometry buffers")
 			return
-	var slot_index: int = _free_indices.pop_back() if not _free_indices.is_empty() else _next_slot
+	var recycled := not _free_indices.is_empty()
+	var slot_index: int = _free_indices.pop_back() if recycled else _next_slot
+	# The previous frame may still refer to the former occupant. Keep the
+	# movement flag through the first draw (_settle runs before tracing).
+	if recycled: _stirring[id] = _stir_clock + 2
 	if slot_index == _next_slot: _next_slot += 1
 	# The slot's last holder may have left its own.
 	if _deform_vec4 > 0: _rd.buffer_clear(_deforms, slot_index * _deform_vec4 * 16, _deform_vec4 * 16)
@@ -1105,6 +1114,10 @@ func _update_material(id: int, record: PackedByteArray) -> void:
 	var slot: Dictionary = _slots.get(id, {})
 	if slot.is_empty(): return
 	var flags := record.decode_u32(8)
+	# A different frame in an alpha atlas can change the entire silhouette.
+	# Set the bit as part of this upload, without a second buffer update.
+	if not _new_geometry.has(id) and ((flags | int(slot.get("flags", 0))) & SURFACE_ALPHA) != 0:
+		_stirring[id] = _stir_clock + STIR_FOR
 	# Vulkan's ray-facing test sees Godot's raster fronts with reversed winding.
 	var facing := RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FLIP_FACING_BIT if (flags & SURFACE_PRIMARY_CULL_BACK) != 0 else DOUBLE_SIDED
 	var cut := _all_open or (flags & _open_flags) != 0
@@ -1121,6 +1134,12 @@ func _update_material(id: int, record: PackedByteArray) -> void:
 	slot.flags = flags & ~SURFACE_PRIMARY_CULL_BACK
 	record.encode_u32(8, slot.flags | (STIRS if _stirring.has(id) else 0))
 	_rd.buffer_update(_slot_buffer, slot.index * SLOT_BYTES, SLOT_BYTES, record)
+
+func _update_uv(id: int, bytes: PackedByteArray) -> void:
+	var slot: Dictionary = _slots.get(id, {})
+	if not slot.has("flags") or bytes.size() != 16: return
+	_rd.buffer_update(_slot_buffer, slot.index * SLOT_BYTES + 48, 16, bytes)
+	if slot.cut: _stir(id)
 
 ## Something moved or bent: the light under its shadow keeps up with it (pt_shaders.gd STIR_HISTORY).
 func _stir(id: int) -> void:
@@ -1263,6 +1282,9 @@ func _deform(id: int, bytes: PackedByteArray) -> void:
 	var slot: Dictionary = _slots.get(id, {})
 	if slot.is_empty() or _deform_vec4 == 0 or bytes.size() != _deform_vec4 * 16: return
 	_rd.buffer_update(_deforms, slot.index * bytes.size(), bytes.size(), bytes)
+	# Wind can move a shadow without changing either pose or transform.
+	# The initial constants only establish the shape of a new mesh.
+	if not _new_geometry.has(id): _stir(id)
 	_dirty[id] = true
 
 func _skin(op: Array) -> void:
@@ -1356,9 +1378,12 @@ func _free_skin(slot: Dictionary) -> void:
 			if rid.is_valid(): _rd.free_rid(rid)
 	slot.skin = {}
 
-func _free_slot(id: int) -> bool:
+func _free_slot(id: int, notify_shadow := false) -> bool:
 	var slot: Dictionary = _slots.get(id, {})
 	if slot.is_empty(): return false
+	# A vacated slot can be the last blocker of a now unshadowed pixel.
+	if notify_shadow and not _stirring.has(id) and not _new_geometry.has(id):
+		_mark_stirring(id, true)
 	_changed[id] = true
 	_cut.erase(id)
 	_glass_slots.erase(id)

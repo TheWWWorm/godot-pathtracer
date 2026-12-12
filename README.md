@@ -32,6 +32,15 @@ origin and 32,768 metres away. It pans both perspective and orthographic
 cameras. The spotlight test checks that soft shadows preserve the centre
 brightness of a narrow, unobstructed beam.
 
+To check sprite animations and shadows from moving objects, run
+
+    godot --headless --path . --script res://lab/probe_cards.gd
+    godot --path . --fixed-fps 60 res://lab/gallery.tscn -- --features --deform-shadow
+
+The first check measures the work to update 64 sprite masks. The second
+measures how quickly a shadow arrives and clears when a mesh bends or a
+sprite changes frames, hides, moves or leaves the scene.
+
 To time a change fairly on a busy graphics card, put one side of it behind a
 macro and let the lab time both by turns:
 
@@ -45,6 +54,7 @@ tracking the same target. `--picture` freezes the scene and camera for the
 image comparison and says whether the two look the same and which is the
 noisier. `-- --bench` just times it. Run it twice: the first start of a changed
 shader is slower, as the driver goes on improving it for the next.
+Add `--textured` for repeating brickwork on the street and objects.
 
 Use `--scale=2` to benchmark lighting at half resolution, as in the low and
 medium presets. The pictures also use that scale. To compare grouped lighting

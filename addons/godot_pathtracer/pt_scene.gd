@@ -160,13 +160,27 @@ func release(id: int) -> void:
 	_users[id] -= 1
 	if _users[id] > 0: return
 	_users.erase(id)
-	_ids.erase(_keys.get(id, ""))
-	_keys.erase(id)
+	if _keys.has(id):
+		_ids.erase(_keys[id])
+		_keys.erase(id)
 	for layer: int in _held.get(id, []): _release_layer(layer)
 	_held.erase(id)
 	_shades.erase(id)
 	_glowing.erase(id)
 	_ops.append(["free", id])
+
+## Stop offering an animated surface under its original material key.
+## Existing shared instances must first be collected with their new looks.
+func make_private(id: int) -> bool:
+	if _users.get(id, 0) != 1: return false
+	if _keys.has(id):
+		_ids.erase(_keys[id])
+		_keys.erase(id)
+	return true
+
+## Sprite atlas scale and offset in the same order as record().
+func set_uv(id: int, uv: Vector4) -> void:
+	_ops.append(["uv", id, PackedVector4Array([uv]).to_byte_array()])
 
 ## (It cannot begin or stop to give light: its surface() decides that.)
 func set_look(id: int, look: Dictionary) -> void:
@@ -184,6 +198,10 @@ func set_look(id: int, look: Dictionary) -> void:
 ## New vertex positions (morphs, cloth, anything posed on the CPU).
 func pose(id: int, positions: PackedVector3Array) -> void:
 	_ops.append(["pose", id, positions.to_byte_array()])
+
+## Reconsider a moving shadow without changing the surface geometry.
+func stir(id: int) -> void:
+	_ops.append(["stir", id])
 
 ## Skins a dynamic surface on the GPU from then on. `binds`: how many matrices
 ## each bones() call brings. False when the mesh surface holds no weights.

@@ -29,6 +29,11 @@ func _process(_delta: float) -> void:
 
 func _run_features() -> void:
 	await _frames(10)
+	if "--deform-shadow" in OS.get_cmdline_user_args():
+		await _check_deform_shadow()
+		await _check_cutout_shadow()
+		_finish()
+		return
 	if "--bounce-sampling" in OS.get_cmdline_user_args():
 		await _check_bounce_sampling()
 		_finish()
@@ -87,6 +92,8 @@ func _run_features() -> void:
 	await _check_glow()
 	await _check_glow_mask()
 	await _check_posed_glow()
+	await _check_deform_shadow()
+	await _check_cutout_shadow()
 	await _check_lamp_history()
 	await _check_lamp_colour()
 	await _check_lamp_grid()
@@ -1277,6 +1284,85 @@ bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out ve
 	test.stop()
 	test.free()
 	_tracer = saved
+
+## Change only the deformation constants, as a tree swaying in the wind
+## does. A fixed lamp illuminates the wall behind the moving shadow.
+func _check_deform_shadow() -> void:
+	await _clear(0.0, Color.BLACK)
+	_look(Vector3(0, 0, 4), Vector3.ZERO)
+	_put(_box_mesh(Vector3(10, 10, 0.2)), _material(Color.WHITE), Vector3(0, 0, -0.1))
+	var blocker := _put(_box_mesh(Vector3(0.6, 0.6, 0.1)), _material(Color.WHITE), Vector3(1, 1, 1))
+	var lamp := OmniLight3D.new()
+	lamp.position = Vector3(2, 0, 2)
+	lamp.light_energy = 10
+	lamp.omni_range = 8
+	_stage.add_child(lamp)
+	var bounces := _tracer.bounces
+	_tracer.bounces = 0
+	if await _trace(32, {"specular": false, "defines": "#define LAMP_JITTER(size) 0.0", "deform": """
+#define PT_HOOK_DEFORM
+vec3 pt_hook_deform(vec3 p, vec2 uv, uint slot) { return p + deforms[slot].xyz; }
+"""}):
+		var id: int = _tracer._objects[blocker.get_instance_id()].surfaces[0][0]
+		var lit := await _history_red("light")
+		_tracer._scene._ops.append(["deform", id, PackedFloat32Array([0, -1, 0, 0]).to_byte_array()])
+		await _traced(6)
+		var shaded := await _history_red("light")
+		_result("a shadow from a bent mesh reaches the wall in six frames",
+			lit > 0.1 and shaded < lit * 0.16, str([lit, shaded]))
+		await _traced(60)
+		var settled := await _history_red("light", 3)
+		_result("a resting mesh lets the wall accumulate a full history", settled >= 20, str(settled))
+		_tracer._scene._ops.append(["deform", id, PackedFloat32Array([0, 0, 0, 0]).to_byte_array()])
+		await _traced(6)
+		var restored := await _history_red("light")
+		_result("a shadow clears when a resting mesh bends away",
+			absf(restored - lit) < lit * 0.16, str([lit, restored]))
+	_tracer.stop()
+	_tracer.bounces = bounces
+
+## A sprite changes frames without moving its shadow proxy. The old
+## silhouette must also clear when the proxy hides or leaves the scene.
+func _check_cutout_shadow() -> void:
+	await _clear(0.0, Color.BLACK)
+	_look(Vector3(0, 0, 4), Vector3.ZERO)
+	_put(_box_mesh(Vector3(10, 10, 0.2)), _material(Color.WHITE), Vector3(0, 0, -0.1))
+	var atlas := Image.create_empty(64, 64, false, Image.FORMAT_RGBA8)
+	atlas.fill(Color.TRANSPARENT)
+	atlas.fill_rect(Rect2i(0, 0, 32, 64), Color.WHITE)
+	var mask := _material(Color.WHITE)
+	mask.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+	mask.albedo_texture = ImageTexture.create_from_image(atlas)
+	mask.uv1_scale = Vector3(0.5, 1, 1)
+	mask.uv1_offset = Vector3(0.5, 0, 0)
+	var proxy := _put(QuadMesh.new(), mask, Vector3(1, 0, 1))
+	proxy.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+	var lamp := OmniLight3D.new()
+	lamp.position = Vector3(2, 0, 2)
+	lamp.light_energy = 10
+	lamp.omni_range = 8
+	_stage.add_child(lamp)
+	var bounces := _tracer.bounces
+	_tracer.bounces = 0
+	if await _trace(48, {"specular": false, "layer_size": 64, "defines": "#define LAMP_JITTER(size) 0.0"}):
+		var lit := await _history_red("light")
+		for change: String in ["next frame", "previous frame", "frame again", "hide", "show", "move", "return", "free"]:
+			var blocks := change in ["next frame", "frame again", "show", "return"]
+			match change:
+				"hide": proxy.hide()
+				"show": proxy.show()
+				"move": proxy.position.y = 1.5
+				"return": proxy.position.y = 0.0
+				"free": proxy.free()
+				_:
+					mask.uv1_offset.x = 0.0 if blocks else 0.5
+					_tracer.update_cutout(proxy)
+			await _traced(6)
+			var value := await _history_red("light")
+			_result("a sprite shadow follows " + change, lit > 0.1 and absf(value - (0.0 if blocks else lit)) < lit * 0.16, str([lit, value]))
+			await _traced(50)
+	_tracer.stop()
+	_tracer.bounces = bounces
 
 func _check_lamp_history() -> void:
 	await _clear(0.0, Color.BLACK)

@@ -1176,10 +1176,11 @@ func _shared_rig() -> bool:
 	items[0].hide()
 	rig.set_bone_pose_position(0, Vector3(3, 0, 0))
 	var ops: Array = tracer._snapshot()[0]
-	ok = ok and ops.size() == 2 and ops[0][2].decode_float(12) == 3.0 and ops[1][2].decode_float(12) == 4.0
+	var shadow := ["stir", packet[1][0][0]]
+	ok = ok and ops.size() == 3 and ops[0] == shadow and ops[1][2].decode_float(12) == 3.0 and ops[2][2].decode_float(12) == 4.0
 	items[0].show()
 	ops = tracer._snapshot()[0]
-	ok = ok and ops.size() == 1 and ops[0][1] == packet[1][0][0] and ops[0][2].decode_float(12) == 3.0
+	ok = ok and ops.size() == 2 and ops[1] == shadow and ops[0][1] == packet[1][0][0] and ops[0][2].decode_float(12) == 3.0
 	for item in items: tracer._drop(item.get_instance_id())
 	ok = ok and tracer._rigs.is_empty()
 	tracer.free()
@@ -1215,10 +1216,11 @@ func _mixed_skin(weighted: int) -> bool:
 	ok = ok and packet[1].is_empty() and packet[0].size() == 1 and packet[0][0][0] == "bones" and packet[0][0][1] == id
 	item.hide()
 	rig.set_bone_pose_position(0, Vector3(3, 0, 0))
-	ok = ok and tracer._snapshot()[0].is_empty()
+	var changes := [["stir", packet[2].groups[0][2][0][0]], ["stir", packet[2].groups[0][2][1][0]]]
+	ok = ok and tracer._snapshot()[0] == changes and tracer._snapshot()[0].is_empty()
 	item.show()
 	packet = tracer._snapshot()
-	ok = ok and packet[0].size() == 1 and packet[0][0][2].decode_float(12) == 3.0
+	ok = ok and packet[0].slice(1) == changes and packet[0][0][0] == "bones" and packet[0][0][2].decode_float(12) == 3.0
 	tracer.free()
 	rig.free()
 	return ok
@@ -1321,12 +1323,13 @@ func _shadow_changes() -> bool:
 	item.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	var changed := tracer._snapshot()
 	var held: Array = changed[2].groups[0][2]
-	var ok: bool = changed[0].is_empty() and changed[1].is_empty() and before[0][2] == Effect.RAY_GEOMETRY
+	var shadow := [["stir", before[0][0]]]
+	var ok: bool = changed[0] == shadow and changed[1].is_empty() and before[0][2] == Effect.RAY_GEOMETRY
 	ok = ok and held[0][2] == Effect.RAY_SHADELESS and held[1][2] == Effect.RAY_GLASS
 	item.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
 	item.position.x = 2.0
 	var moving := tracer._snapshot()
-	ok = ok and moving[0].is_empty() and moving[2].groups.is_empty() and moving[1][0][2] == Effect.RAY_PROXY
+	ok = ok and moving[0] == shadow and moving[2].groups.is_empty() and moving[1][0][2] == Effect.RAY_PROXY
 	item.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	ok = ok and tracer._snapshot()[1][0][2] == Effect.RAY_GEOMETRY and held[0][2] == Effect.RAY_SHADELESS
 	tracer.free()

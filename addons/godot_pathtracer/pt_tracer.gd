@@ -38,6 +38,8 @@ var user: Array[Vector4] = []
 var user_textures: Array[Texture2D] = []
 var view_flags := 0
 var light_size := 0.1
+var _sun_radius := SUN_RADIUS
+var _light_gain_meta: StringName
 ## Sky radiance for rays that escape (linear); null = the environment's sky, or its ambient.
 var sky: Variant = null
 var reflections := 1.0
@@ -79,13 +81,14 @@ class TrackedMesh:
 	var shadow_mode: GeometryInstance3D.ShadowCastingSetting
 	var branch: int
 	var transform := Transform3D.IDENTITY
-	var still := 0
+	var still := 0   # visible frames at the same transform, -1 while hidden
 	var held := false
 	var animated := false
 	var rig: RigPose
 	var skinned: PackedInt64Array
 	var pose: PackedByteArray
 	var morphs: Variant
+	var cutout: Variant   # Last animated mask look, only for update_cutout.
 
 var _objects := {}   # instance id -> TrackedMesh
 var _rigs := {}      # [skeleton id, immutable resolved binds] -> RigPose
@@ -135,6 +138,9 @@ func start(root: Node3D, camera: Camera3D, environment: Environment, sun: Direct
 	return ""
 
 func _configure(setup: Dictionary) -> void:
+	_contract.keep_layers = int(setup.get("keep_layers", 0))
+	_sun_radius = clampf(float(setup.get("sun_radius", SUN_RADIUS)), 0.0, PI * 0.49)
+	_light_gain_meta = StringName(setup.get("light_gain_meta", ""))
 	var options := {"glows": glowing_lights}.merged(setup, true)
 	# look_of uses mesh UVs and _frame submits no rectangle lights. Leave
 	# these paths available to custom collectors and explicit overrides.
@@ -191,6 +197,46 @@ func refresh_sky() -> void:
 ## instance and surface overrides, so this is explicit while tracing.
 func refresh_materials() -> void:
 	if _scanned: _check_materials = true
+
+## An animated sprite changed the frame of its private alpha mask. Update
+## only its UVs while the atlas, coverage and other properties stay the same.
+func update_cutout(node: MeshInstance3D) -> void:
+	if not is_instance_valid(node) or _scene == null: return
+	var tracked: TrackedMesh = _objects.get(node.get_instance_id())
+	var mask := node.material_override as BaseMaterial3D
+	if tracked == null:
+		# A pending node will be read in its current frame. An omitted
+		# mask can become visible again after its opacity changes.
+		if _scanned and _traceable(mask) and not _waiting.has(node) and not _skipped(node): refresh_materials()
+		return
+	if tracked.surfaces.size() != 1 or node.mesh == null \
+			or node.mesh.get_instance_id() != tracked.mesh_id or not _traceable(mask) \
+			or mask.transparency != BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR or mask.emission_enabled:
+		refresh_materials()
+		return
+	var surface: Array = tracked.surfaces[0]
+	if surface[3] != mask.get_instance_id():
+		refresh_materials()
+		return
+	var look := PtScene.look_of(mask)
+	var authored := PtScene.look_hash(look)
+	if surface[4] == authored: return
+	var uv_only := false
+	if tracked.cutout == null:
+		if not _scene.make_private(surface[0]):
+			refresh_materials()
+			return
+	elif PtScene.look_hash(tracked.cutout) == surface[4]:
+		# Compare the rest of the material, including texture revisions.
+		tracked.cutout.uv_scale = look.uv_scale
+		tracked.cutout.uv_offset = look.uv_offset
+		uv_only = tracked.cutout == look
+	if uv_only:
+		_scene.set_uv(surface[0], Vector4(look.uv_scale.x, look.uv_scale.y, look.uv_offset.x, look.uv_offset.y))
+	else:
+		_scene.set_look(surface[0], look)
+	tracked.cutout = look
+	surface[4] = authored
 
 func _see_sky() -> void:
 	_sky_image = PtScene.sky_image(_environment)
@@ -475,13 +521,17 @@ func _snapshot() -> Array:
 		# Remove a hidden instance once. Its transform, shadow mask and
 		# animation can all catch up together on the first visible frame.
 		if not mi.is_visible_in_tree():
+			if object.still >= 0:
+				for made: Array in object.surfaces:
+					if made[2] == Effect.RAY_GEOMETRY or made[2] == Effect.RAY_PROXY: _scene.stir(made[0])
 			if object.held:
 				object.held = false
 				_changed_branches[object.branch] = true
-			object.still = 0
+			object.still = -1
 			continue
 		# Games switch shadows on existing meshes. Only the instance mask
 		# changes, so a held branch can update without reloading geometry.
+		var changed_shadow := object.still < 0 or mi.cast_shadow != object.shadow_mode
 		if mi.cast_shadow != object.shadow_mode:
 			object.shadow_mode = mi.cast_shadow
 			var mask := _shadow_mask(object.shadow_mode)
@@ -491,6 +541,11 @@ func _snapshot() -> Array:
 				if object.held: _changed_branches[object.branch] = true
 		if object.animated: _animate(object, mi)
 		var transform := mi.get_global_transform_interpolated()   # as the raster draws it
+		# A held instance has no previous transform in the moving list.
+		if changed_shadow or (object.held and transform != object.transform):
+			for made: Array in object.surfaces:
+				if made[2] != Effect.RAY_GLASS: _scene.stir(made[0])
+			if object.still < 0: object.still = 0
 		if transform == object.transform:
 			# A held mesh may still animate, but its instance is already in the branch.
 			if object.held: continue
@@ -585,7 +640,9 @@ func _light_records() -> PackedFloat32Array:
 		if not l.is_visible_in_tree() or l.light_energy <= 0.0 or l.light_negative: continue
 		var transform := l.global_transform
 		var p := transform.origin
-		var colour := l.light_color.srgb_to_linear() * l.light_energy
+		var gain := float(l.get_meta(_light_gain_meta, 1.0)) if _light_gain_meta != &"" else 1.0
+		if not is_finite(gain) or gain <= 0.0: continue
+		var colour := l.light_color.srgb_to_linear() * (l.light_energy * gain)
 		var clearance := 0.05 if Contract.saved_shadow(l) else 0.5
 		rows[at] = Vector4(p.x, p.y, p.z, maxf(l.light_size, light_size))
 		var spot := l as SpotLight3D
@@ -627,7 +684,7 @@ func _frame() -> Dictionary:
 		if object == null or not object.node.is_visible_in_tree(): continue
 		for glow: Array in _glows[id]: glows.append([glow[0], object.transform, glow[1], glow[2]])
 	var values := {"glows": glows, "statics": [], "static_version": 0, "groups": _groups, "held_list": _held_list, "lights": _light_records(),
-		"sun_direction": Vector4(toward.x, toward.y, toward.z, tan(SUN_RADIUS)),
+		"sun_direction": Vector4(toward.x, toward.y, toward.z, tan(_sun_radius)),
 		"sun_color": Vector4(sun.r, sun.g, sun.b, 1.0 if sun_on else 0.0),
 		"ambient": Vector4(ambient.r, ambient.g, ambient.b, 0.5), "fog": fog,
 		"tuning": Vector4(1.0, 0.0, 0.5, _sun.light_specular if sun_on else 0.0),

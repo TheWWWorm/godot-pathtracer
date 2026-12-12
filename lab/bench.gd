@@ -15,6 +15,7 @@ extends "res://lab/lab.gd"
 ##   --short-history forces the first-pass spatial noise estimate on every surface
 ##   --moving-lamps uses a 16-light budget and moves the lamps along the street
 ##   --fullbright makes objects above the pavement emit their own colour on secondary hits
+##   --textured adds opaque brick textures to the ground, walls and moving objects
 ## Nothing else should be using the graphics card.
 
 const THINGS := 260
@@ -204,6 +205,21 @@ func _gather(times: Dictionary) -> void:
 			if not times.has(label): times[label] = []
 			times[label].append(seen[label])
 
+# Keep the scene layout and light colours identical with and without textures.
+func _brick_paint(material: StandardMaterial3D, repeat: float) -> StandardMaterial3D:
+	if not "--textured" in OS.get_cmdline_user_args(): return material
+	var bricks := Image.create_empty(256, 256, false, Image.FORMAT_RGBA8)
+	bricks.fill(Color(0.12, 0.1, 0.09))
+	for row in 16:
+		for column in range(-1, 8):
+			var shade := 1.0 - 0.04 * ((row * 17 + column * 23) & 7)
+			var x := column * 32 + (row & 1) * 16
+			bricks.fill_rect(Rect2i(x, row * 16, 30, 14), Color(shade, shade, shade))
+	bricks.generate_mipmaps()
+	material.albedo_texture = ImageTexture.create_from_image(bricks)
+	material.uv1_scale = Vector3(repeat, repeat, 1)
+	return material
+
 func _build() -> void:
 	var dice := RandomNumberGenerator.new()
 	dice.seed = 7
@@ -228,10 +244,10 @@ func _build() -> void:
 	add_child(_camera)
 
 	# A wet road between two pavements, and walls along them.
-	_add_mesh(_box_mesh(Vector3(44, 0.2, 60)), _material(Color(0.4, 0.38, 0.35)), Vector3(0, -0.12, 0))
-	_add_mesh(_box_mesh(Vector3(7, 0.2, 60)), _material(Color(0.2, 0.2, 0.22), 0.25), Vector3(0, -0.1, 0))
+	_add_mesh(_box_mesh(Vector3(44, 0.2, 60)), _brick_paint(_material(Color(0.4, 0.38, 0.35)), 10), Vector3(0, -0.12, 0))
+	_add_mesh(_box_mesh(Vector3(7, 0.2, 60)), _brick_paint(_material(Color(0.2, 0.2, 0.22), 0.25), 6), Vector3(0, -0.1, 0))
 	var paint: Array[StandardMaterial3D] = []
-	for i in 12: paint.append(_material(Color.from_hsv(dice.randf(), 0.5, 0.75), dice.randf_range(0.35, 1.0)))
+	for i in 12: paint.append(_brick_paint(_material(Color.from_hsv(dice.randf(), 0.5, 0.75), dice.randf_range(0.35, 1.0)), 1.5))
 	for i in 18:
 		var side := -1.0 if i % 2 == 0 else 1.0
 		var tall := dice.randf_range(3.0, 7.0)

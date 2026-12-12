@@ -43,7 +43,22 @@ does anything that cannot be traced.
     tracer.read_time = 6.0               # milliseconds a frame for reading new meshes, so that none stalls it long
     tracer.refresh_sky()                 # after changing the environment's sky
     tracer.refresh_materials()           # after editing a material or replacing an override
+    tracer.update_cutout(sprite)         # after changing the atlas frame on an alpha-scissored mesh
     tracer.reset_history()               # after a cut to somewhere else
+
+For an animated sprite, use a single-surface `MeshInstance3D` with its own
+non-emissive alpha-scissor material override. Call `update_cutout` after
+setting `uv1_scale` and `uv1_offset`. Once the mask is private, frame changes
+send only the four UV values. Shared surfaces use a material refresh.
+
+The fifth argument to `tracer.start` is a setup dictionary. Along with the
+effect settings below, the ordinary scene collector accepts these keys.
+
+| Key | What it does |
+| --- | --- |
+| `sun_radius` | Sun angular radius in radians. Defaults to 0.02. |
+| `keep_layers` | Bit mask of layers that still receive raster light, for example on sprites. Defaults to zero. |
+| `light_gain_meta` | Optional name of a numeric metadata field on omni and spot lights. The tracer multiplies the light's energy by this value. Missing values default to 1. Zero or negative values leave the traced light slot free. |
 
 The collector also checks materials when its camera becomes current again.
 If a texture changes its pixels without emitting `changed`, call

@@ -560,7 +560,8 @@ layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D primary_out; // 
 layout(set = 1, binding = 12, rgba16f) uniform writeonly image2D surface_out; // as guide_out (where w is 0, x = distance)
 // The sun's visibility over recent frames (r), how many (g), the lights'
 // unshadowed level (b). Where it changes, the lighting history is cut short.
-// (g also holds how long the shadow of something that moves still counts, times 16.)
+// g also holds how long a moving shadow counts, times 16. Negative g
+// stores a resting lamp blocker alongside the sun sample (see below).
 layout(set = 1, binding = 7, rgba16f) uniform readonly image2D previous_sun;
 layout(set = 1, binding = 8, rgba16f) uniform writeonly image2D sun_out;
 // The raster colour: albedo + emission while tracing (the specular share below).
@@ -706,6 +707,9 @@ const bool pt_has_glass = PT_GLASS != 0;
 #endif
 #ifndef PT_STIRS
 #define PT_STIRS 1   // 0: such shadows trail behind
+#endif
+#ifndef PT_LAST_BLOCKER
+#define PT_LAST_BLOCKER PT_STIRS
 #endif
 #ifndef STREAK_HISTORY
 #define STREAK_HISTORY 24.0
@@ -973,6 +977,7 @@ Payload closest(vec3 origin, vec3 direction, float max_distance, uint mask, uint
 
 // Whether something that moves shadows what the camera sees (rays from there: pt_at_first).
 bool pt_stirred = false, pt_at_first = false;
+uint pt_blocker = NO_SLOT;
 
 bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	// Where nothing in the scene is cut away, the first touch is the answer.
@@ -980,8 +985,10 @@ bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	payload.shadow_ray = true;
 	pass_through(solid ? gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT : gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, direction, max_distance);
 	if (payload.found == 0u) return false;
-	if (PT_STIRS != 0 && pt_at_first && (slots[instance_slot(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)))].geometry.z & SLOT_STIRS) != 0u)
-		pt_stirred = true;
+	if (PT_STIRS != 0 && pt_at_first) {
+		pt_blocker = instance_slot(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)));
+		if ((slots[pt_blocker].geometry.z & SLOT_STIRS) != 0u) pt_stirred = true;
+	}
 	return true;
 }
 
@@ -1918,6 +1925,8 @@ void main() {
 		}
 		float level;
 		vec3 sample_specular;
+		// The sun already tracks its own visibility. Keep the lamp's hit.
+		pt_blocker = NO_SLOT;
 		if (!seen_through) {
 			gathered.lamps += point_light(origin, normal, mask, state, level, v, fallback ? 0.0 : sheen_roughness, sheen_f0, sample_specular);
 			specular += sample_specular;
@@ -2091,6 +2100,16 @@ void main() {
 			if (abs(guide.w - expected) > 0.03 * expected + 0.05 || dot(guide.xyz, normal) < 0.85) continue;
 			sum += imageLoad(previous_light, q) * w;
 			vec4 kept = imageLoad(previous_sun, q);
+#if PT_LAST_BLOCKER
+			// A blocker that starts moving after a long rest can leave the
+			// ray completely. Its old slot still tells us that it moved.
+			if (kept.g < 0.0) {
+				uint tag = uint(-kept.g) - 1u;
+				uint old = uint(kept.r) | ((tag & 31u) << 11u);
+				if (old != pt_blocker && (slots[old].geometry.z & SLOT_STIRS) != 0u) pt_stirred = true;
+				kept.rg = vec2(float(tag >> 9u), float((tag >> 5u) & 15u));
+			}
+#endif
 			if (PT_STIRS != 0) {
 				// (kept above the sun's frames, see below)
 				float frames_left = floor(kept.g / 16.0);
@@ -2182,6 +2201,15 @@ void main() {
 	// (kept within what the image holds: an infinity would stay for good)
 	sun_kept.a = half_floats(vec3(mix(moment, min(bright * bright, 6e4), 1.0 / history))).x;
 	if (PT_STIRS != 0) sun_kept.g += stirred * 16.0;
+#if PT_LAST_BLOCKER
+	// With the sun fully visible or fully hidden, its visibility needs
+	// one bit. Two exact half-float integers then hold the 16-bit slot,
+	// visibility and frame count. Leave penumbra samples untouched.
+	if (pt_blocker != NO_SLOT && stirred == 0.0 && (sun_kept.r == 0.0 || sun_kept.r == 1.0) && sun_kept.g <= 15.0) {
+		uint tag = (pt_blocker >> 11u) | (uint(round(sun_kept.g)) << 5u) | (uint(sun_kept.r) << 9u);
+		sun_kept.rg = vec2(float(pt_blocker & 2047u), -float(tag + 1u));
+	}
+#endif
 	imageStore(sun_out, cell, sun_kept);
 #if PT_SEPARATE_SURFACES
 	imageStore(mark_out, cell, uvec4(own_mark));
