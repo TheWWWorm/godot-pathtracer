@@ -29,6 +29,10 @@ func _process(_delta: float) -> void:
 
 func _run_features() -> void:
 	await _frames(10)
+	if "--colour-mips" in OS.get_cmdline_user_args():
+		await _check_colour_mips()
+		_finish()
+		return
 	if "--material-finish" in OS.get_cmdline_user_args():
 		await _check_reflected_finish()
 		_finish()
@@ -107,6 +111,7 @@ func _run_features() -> void:
 	await _check_maps()
 	await _check_reflected_finish()
 	await _check_native()
+	await _check_colour_mips()
 	await _check_soft_cards()
 	await _check_cutout_colour()
 	await _check_texture_growth()
@@ -1802,6 +1807,49 @@ bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out ve
 	_tracer.stop()
 	_tracer.free()
 	_tracer = saved
+
+## Equal black and white areas should return half of the incident light.
+## Reuse the same image as data, where its original byte average must stay.
+func _check_colour_mips() -> void:
+	await _clear(0.0, Color.BLACK)
+	var pixels := Image.create_empty(64, 64, false, Image.FORMAT_RGBA8)
+	pixels.fill(Color.BLACK)
+	for x in range(0, 64, 2): pixels.fill_rect(Rect2i(x, 0, 1, 64), Color.WHITE)
+	var paint := _material(Color.WHITE)
+	paint.albedo_texture = ImageTexture.create_from_image(pixels)
+	paint.normal_enabled = true
+	paint.normal_texture = paint.albedo_texture
+	_put(_box_mesh(Vector3(8, 4, 0.1)), paint, Vector3(0, 0, -1))
+	_look(Vector3.ZERO, Vector3.FORWARD)
+	var hooks := """
+#define PT_HOOK_SHADE
+bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light) {
+	light = vec3(0.0);
+	if (s.slot == NO_SLOT) return true;
+	Slot look = slots[s.slot];
+	light.r = bounce_colour(look, s.uv, 1.0).r;
+	light.g = bounce_colour(look, s.uv, 2.0).r;
+	if (look.more.y != NO_TEXTURE) light.b = sample_layer(look.more.y & 65535u, s.uv, 1.0, look.geometry.z).r;
+	return true;
+}
+"""
+	for enabled: bool in [false, true]:
+		if not await _trace(10, {"layer_size": 64, "specular": false, "linear_mips": enabled, "hooks": hooks}): return
+		var encoded := Color(128.0 / 255.0, 0, 0).srgb_to_linear().r
+		var expected := 0.5 if enabled else encoded
+		for grown: bool in [false, true]:
+			if grown:
+				if not enabled: break
+				for i in 8:
+					var extra := _material(Color.WHITE)
+					extra.albedo_texture = ImageTexture.create_from_image(pixels)
+					_put(BoxMesh.new(), extra, Vector3(20 + i, 0, 0))
+				if not await _traced(12): return
+			var value := Vector3(await _history_red("light"), await _history_red("light", 1), await _history_red("light", 2))
+			var size_ok: bool = not grown or _tracer.stats().layer_storage == 16
+			_result("colour and data mips with linear filtering %s and growth %s" % [enabled, grown],
+				size_ok and value.distance_to(Vector3(expected, expected, encoded)) < 0.009, str(value))
+		_tracer.stop()
 
 func _check_cutout_colour() -> void:
 	await _clear(0.0, Color.BLACK)

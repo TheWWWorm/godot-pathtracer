@@ -46,6 +46,15 @@ and check the direction of reflected normals at five normal-map strengths, run
 
     godot --path . --fixed-fps 60 res://lab/gallery.tscn -- --features --material-finish
 
+To verify linear-light filtering of generated colour mipmaps, run
+
+    godot --path . --script res://lab/probe_mips.gd
+    godot --path . --fixed-fps 60 res://lab/gallery.tscn -- --features --colour-mips
+
+The probe checks layer reuse, array growth and preservation of data, alpha
+and untouched mip levels. The gallery measures the light returned by a
+black and white texture used for both colour and data.
+
 To time a change fairly on a busy graphics card, put one side of it behind a
 macro and let the lab time both by turns:
 
@@ -60,6 +69,12 @@ image comparison and says whether the two look the same and which is the
 noisier. `-- --bench` just times it. Run it twice: the first start of a changed
 shader is slower, as the driver goes on improving it for the next.
 Add `--textured` for repeating brickwork on the street and objects.
+To compare linear and encoded mip filtering, run
+
+    godot --path . --disable-vsync res://lab/bench.tscn -- --textured --picture --ab=linear_mips:0
+
+Noise is measured against each variant's own converged picture. The
+separate image comparison includes intentional changes in brightness.
 
 Use `--scale=2` to benchmark lighting at half resolution, as in the low and
 medium presets. The pictures also use that scale. To compare grouped lighting

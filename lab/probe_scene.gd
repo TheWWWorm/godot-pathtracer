@@ -203,6 +203,10 @@ func _run() -> void:
 		printerr("CHECK FAIL pending texture uploads across submit, reset and release")
 		quit(1)
 		return
+	if not _colour_mips():
+		printerr("CHECK FAIL colour mips, shared data maps or recycled layer role")
+		quit(1)
+		return
 	if not _texture_refresh() or not _texture_storage() or not _texture_replacement() or not _texture_overflow():
 		printerr("CHECK FAIL in-place texture refresh")
 		quit(1)
@@ -311,6 +315,59 @@ func _texture_uploads() -> bool:
 	failed.submit([], [], {})
 	failed.queue_layer(0, blue)
 	return failed._pending_ops.is_empty() and failed._pending_slots.is_empty()
+
+func _colour_mips() -> bool:
+	var effect := Effect.new({"layers": 2, "layer_size": 8})
+	var red := PackedByteArray([255, 0, 0, 255])
+	var blue := PackedByteArray([0, 0, 255, 255])
+	effect.queue_layer(0, blue, true)
+	effect.queue_layer(1, blue)
+	effect.queue_sheet(1, red)
+	effect.queue_layer(1, red, true)
+	effect.queue_layer(0, red)
+	effect.queue_sheet(1, blue)
+	if effect._take_uploads() != [["layer", 0, red], ["layer", 1, red, true], ["sheet", 1, blue]]: return false
+	var scene := Scene.new(effect)
+	var image := Image.create_empty(8, 8, false, Image.FORMAT_RGBA8)
+	image.fill(Color.WHITE)
+	var source := ImageTexture.create_from_image(image)
+	var look := {"texture": source, "normal_texture": source, "finish_texture": source,
+		"emission_texture": source, "emission_energy": 1.0}
+	var id := scene.surface("paint", BoxMesh.new(), 0, look)
+	var record: PackedByteArray = scene.take_ops()[1][2]
+	var sent := effect._take_uploads()
+	if sent.size() != 2 or sent[0].size() != 4 or sent[1].size() != 3: return false
+	if record.decode_s32(4) != 0 or record.decode_s32(12) != 0 or record.decode_s32(64) != 1 or record.decode_s32(68) != 1: return false
+	scene.set_look(id, look)
+	if not effect._take_uploads().is_empty(): return false
+	scene.release(id)
+	if scene.layer_count() != 0: return false
+	for options: Dictionary in [{"linear_mips": false}, {"nearest": true}, {"layer_size": 10}]:
+		var raw := Effect.new({"layer_size": 8}.merged(options, true))
+		var maps := Scene.new(raw)
+		maps.surface("plain", BoxMesh.new(), 0, look)
+		var uploads := raw._take_uploads()
+		if raw._sources.has("mips") or uploads.size() != 1 or uploads[0].size() != 3: return false
+	# If there's no room for both versions, retain the original data mips.
+	# Cover both acquisition orders and releasing the first owner.
+	for colour_first: bool in [true, false]:
+		var small := Effect.new({"layers": 1, "layer_size": 8})
+		var cache := Scene.new(small)
+		var paint := {"texture": source}
+		var data := {"normal_texture": source}
+		var a := cache.surface("first", BoxMesh.new(), 0, paint if colour_first else data)
+		var b := cache.surface("other", BoxMesh.new(), 0, data if colour_first else paint)
+		var ops := cache.take_ops()
+		if ops[1][2].decode_s32(4 if colour_first else 68) != 0 or ops[3][2].decode_s32(68 if colour_first else 4) != 0: return false
+		var uploads := small._take_uploads()
+		if uploads.size() != 1 or uploads[0].size() != 3: return false
+		cache.release(a)
+		if cache.layer_count() != 1: return false
+		cache.release(b)
+		if cache.layer_count() != 0 or not cache._layers.is_empty(): return false
+		cache.surface("mask", BoxMesh.new(), 0, {"texture": source, "cutoff": 0.5})
+		if small._take_uploads()[0].size() != 3: return false
+	return true
 
 func _texture_storage() -> bool:
 	# Sheets carry their dimensions in a special code. Normal maps must

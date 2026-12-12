@@ -16,6 +16,7 @@ extends "res://lab/lab.gd"
 ##   --moving-lamps uses a 16-light budget and moves the lamps along the street
 ##   --fullbright makes objects above the pavement emit their own colour on secondary hits
 ##   --textured adds opaque brick textures to the ground, walls and moving objects
+##   --ab=linear_mips:0 compares generated colour mip levels before and after filtering
 ## Nothing else should be using the graphics card.
 
 const THINGS := 260
@@ -89,7 +90,9 @@ func _run(variants: Array) -> void:
 		for variant in variants: all.append({})
 		for turn in turns * variants.size():
 			var which := turn % variants.size()
-			var setup := {"defines": _macros(variants[which]), "lights": 16 if _moving_lamps else 96}
+			var encoded: bool = variants[which] == "linear_mips:0"
+			var setup := {"defines": "" if encoded else _macros(variants[which]),
+				"linear_mips": not encoded, "lights": 16 if _moving_lamps else 96}
 			if "--fullbright" in OS.get_cmdline_user_args():
 				setup.hooks = """
 #define PT_HOOK_HIT
@@ -129,7 +132,9 @@ void pt_hook_hit(inout PtHit h) {
 						_tracer.filter_passes = kind
 						_tracer.reset_history()
 						await _traced(12)
-						sum += _error(shots[0], await _shot("bench_noise")) / 4.0
+						# Variants may intentionally differ in brightness. Measure
+						# noise against each one's own converged image.
+						sum += _error(shots[which], await _shot("bench_noise")) / 4.0
 					all[which]["noise smoothed" if kind > 0 else "noise"] = [sum]
 				_tracer.filter_passes = passes
 				_still = false

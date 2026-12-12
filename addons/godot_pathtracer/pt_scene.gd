@@ -45,7 +45,7 @@ var _users := {}    # id -> users
 var _held := {}     # id -> [texture layers]
 var _shades := {}   # id -> the mean of its vertex colours (as stored), if it has any
 var _glowing := {}  # ids that give light
-var _layers := {}          # [texture, revision, on sheet] -> [layer, has alpha]
+var _layers := {}          # [texture, revision, on sheet, linear mips] -> [layer, has alpha]
 var _layer_textures := {}  # layer -> key in _layers
 var _layer_users := {}     # layer -> users
 var _next_layer := 0
@@ -454,7 +454,8 @@ func _material(look: Dictionary, shade := Color.WHITE, before := []) -> Array:
 		look.erase("_emission_image")
 		if emission_texture != null and saved[0] == emission_texture.get_instance_id() and saved[1] == _texture_revision(emission_texture):
 			prepared = saved[2]
-	var albedo := _layer(texture, native, before, prepared if texture == emission_texture else null)
+	var filtered := _colour_mips(look)
+	var albedo := _layer(texture, native, before, prepared if texture == emission_texture else null, filtered)
 	if albedo[0] >= 0: held.append(albedo[0])
 	var tint: Color = look.get("tint", Color.WHITE)
 	var coloured := int(look.get("vertex_colours", 0))
@@ -469,7 +470,7 @@ func _material(look: Dictionary, shade := Color.WHITE, before := []) -> Array:
 	var emission_layer := -1
 	if energy > 0.0 and (emission.r + emission.g + emission.b > 0.0 or emission_texture != null):
 		flags |= Effect.SURFACE_EMISSION
-		var glow := _layer(emission_texture, native, before, prepared)
+		var glow := _layer(emission_texture, native, before, prepared, filtered)
 		if glow[0] >= 0:
 			held.append(glow[0])
 			emission_layer = glow[0]
@@ -609,12 +610,18 @@ static func look_hash(look: Dictionary) -> int:
 	return look.hash() + _texture_revision(look.get("texture")) + _texture_revision(look.get("emission_texture")) \
 		+ _texture_revision(look.get("finish_texture")) + _texture_revision(look.get("normal_texture"))
 
+func _colour_mips(look: Dictionary) -> bool:
+	# Masked cards sample their base level to avoid colour from rejected texels.
+	return _effect.linear_mips and float(look.get("cutoff", 0.0)) <= 0.0 \
+		and ((int(look.get("flags", 0)) & Effect.SURFACE_THIN) == 0 or look.has("glass"))
+
 # _recycle takes from the back. Keep unchanged maps at the front so an
 # albedo miss won't evict a normal or emission map we have yet to visit.
 func _recycle_order(before: Array, look: Dictionary) -> Array:
 	var keep := []
 	var spare := []
 	var native: bool = look.get("native", false)
+	var filtered := _colour_mips(look)
 	var emission: Texture2D = look.get("emission_texture") if float(look.get("emission_energy", 0.0)) > 0.0 else null
 	for layer: int in before:
 		var key: Array = _layer_textures[layer]
@@ -622,7 +629,7 @@ func _recycle_order(before: Array, look: Dictionary) -> Array:
 		var colour: bool = source == look.get("texture") or source == emission
 		var map: bool = source == look.get("normal_texture") or source == look.get("finish_texture")
 		# Native colour maps may have fallen back to regular layers.
-		var needed: bool = (native and colour) if key[2] else (map or colour)
+		var needed: bool = (native and colour) if key[2] else ((map and not key[3]) or (colour and key[3] == filtered))
 		if needed and key[1] == _texture_revision(source): keep.append(layer)
 		else: spare.append(layer)
 	keep.append_array(spare)
@@ -640,15 +647,17 @@ func _recycle(before: Array, sheet: bool) -> void:
 
 ## The texture-array layer of a texture (uploaded on first use) and whether its
 ## alpha cuts: [layer (-1 none), alpha]. The caller holds one use of the layer.
-func _layer(texture: Texture2D, native := false, before := [], prepared: Image = null) -> Array:
+func _layer(texture: Texture2D, native := false, before := [], prepared: Image = null, filtered := false) -> Array:
 	if texture == null: return [-1, false]
 	# Only albedo and emission accept sheet codes. The same image used as
 	# a normal or finish map must still address an ordinary array layer.
-	var key := [texture, _texture_revision(texture), native and _effect.sheets > 0]
+	var sheet := native and _effect.sheets > 0
+	var key := [texture, _texture_revision(texture), sheet, filtered and not sheet]
 	if key[2] and not _layers.has(key):
 		var fits := maxi(texture.get_width(), texture.get_height()) <= _effect.sheet_size
 		if fits and _free_sheets.is_empty() and _next_sheet >= _effect.sheets: _recycle(before, true)
 		key[2] = fits and (not _free_sheets.is_empty() or _next_sheet < _effect.sheets)
+		if not key[2]: key[3] = filtered
 	if _layers.has(key):
 		var known: Array = _layers[key]
 		if known[0] >= 0: _layer_users[known[0]] = int(_layer_users.get(known[0], 0)) + 1
@@ -658,6 +667,22 @@ func _layer(texture: Texture2D, native := false, before := [], prepared: Image =
 	if not key[2] and _free_layers.is_empty() and _next_layer >= _effect.layers:
 		_recycle(before, false)
 		if _free_layers.is_empty():
+			# One image can serve as both colour and data. If a separate
+			# layer won't fit, share the unmodified chain for both roles.
+			if _effect.linear_mips:
+				var other := [texture, key[1], false, not filtered]
+				if _layers.has(other):
+					var existing: Array = _layers[other]
+					var index: int = existing[0]
+					if not filtered:
+						var raw := _plain(texture)
+						if raw == null: return [-1, false]
+						_upload_layer(index, raw, false)
+						_layers.erase(other)
+						_layers[key] = existing
+						_layer_textures[index] = key
+					_layer_users[index] += 1
+					return existing
 			if not _layers_warned:
 				_layers_warned = true
 				push_warning("Path tracing: more than %d textures; the rest are traced in their average colour" % _effect.layers)
@@ -669,19 +694,22 @@ func _layer(texture: Texture2D, native := false, before := [], prepared: Image =
 	if key[2]:
 		layer = _sheet(image)
 		# A texture may report a different size from its backing image.
-		if layer < 0: return _layer(texture, false, before, image)
+		if layer < 0: return _layer(texture, false, before, image, filtered)
 	else:
 		if not _free_layers.is_empty(): layer = _free_layers.pop_back()
 		else:
 			layer = _next_layer
 			_next_layer += 1
-		image.resize(_effect.layer_size, _effect.layer_size, Image.INTERPOLATE_NEAREST if _effect.nearest_texels else Image.INTERPOLATE_LANCZOS)
-		image.generate_mipmaps()
-		_effect.queue_layer(layer, image.get_data())
+		_upload_layer(layer, image, filtered)
 	_layers[key] = [layer, alpha]
 	_layer_textures[layer] = key
 	_layer_users[layer] = 1
 	return [layer, alpha]
+
+func _upload_layer(layer: int, image: Image, filtered: bool) -> void:
+	image.resize(_effect.layer_size, _effect.layer_size, Image.INTERPOLATE_NEAREST if _effect.nearest_texels else Image.INTERPOLATE_LANCZOS)
+	image.generate_mipmaps()
+	_effect.queue_layer(layer, image.get_data(), filtered)
 
 ## Puts an image on a sheet of its own; -1 where it does not fit or none is left.
 func _sheet(image: Image) -> int:

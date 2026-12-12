@@ -11,6 +11,7 @@ relights the picture.
 | `pt_effect.gd` | The GPU half: a `CompositorEffect` that takes a snapshot each frame |
 | `pt_compositor.gd` | Attaches the tracer to one camera while preserving existing effects. Call `attach(camera, effect)` while active and `detach()` before releasing the effect. |
 | `pt_scene.gd` | Meshes, materials, textures and lights turned into what the GPU half takes |
+| `pt_mips.gd` | GPU filtering of colour textures in linear light at upload time |
 | `pt_contract.gd` | The changes the raster needs while tracing, and undoing them |
 | `pt_shaders.gd` | The GLSL, with hooks for a game's own look |
 | `pt_quality.gd` | Quality levels: low, medium, high, ultra |
@@ -107,6 +108,7 @@ The look is changed from outside, by the setup given to `Effect.new(setup)`:
 | `specular` | Defaults to `true`. Set to `false` for matte scenes or games that include highlights in their own lighting. This enables `PT_MATTE`, skips the reflection blur and saves 16 bytes per lighting cell. The `specular` image is unavailable and the `SHINE` and `HAZE` hooks cannot be used. |
 | `sheets`, `sheet_size` | Room for that many textures kept at their own size (sprite sheets) |
 | `nearest` | For pixel art, mirror and diffuse rays read the nearest base-level albedo texel. Hooks can still request coarser mip levels explicitly. |
+| `linear_mips` | Defaults to `true`. Filter colour levels 1 and 2 in linear light for reflections and diffuse bounces. Applies to ordinary layers with a side divisible by four and linear sampling. |
 | `perceptual_f0` | Pack the square root of the reflectance in bits 12–19 for more precision on dark materials. On by default with `tracer.start` and off with `Effect.new`. The `f0` value in looks and shader hooks stays linear. |
 
 Vertex inputs, indices and UV buffers grow up to the configured budgets.
@@ -127,6 +129,19 @@ the configured limits. Arrays grow in powers of two up to those limits.
 Existing maps and mip levels stay on the GPU during growth. The old and
 new arrays briefly coexist. `layer_storage` and `sheet_storage` in
 `tracer.stats()` give allocated counts excluding placeholders.
+
+For custom collectors, `effect.queue_layer(index, bytes)` keeps every mip
+as supplied. Pass `true` as a third argument for generated colour chains.
+The filter preserves alpha, the base image and levels past 2. Scratch
+textures are allocated on the first such upload, up to 1.25 MiB or one
+layer's two mip levels, whichever is larger. If filtering is unavailable
+the tracer uses the uploaded mipmaps. Native sheets and nearest sampling
+skip the filter.
+
+`PtScene` keeps separate layers when one texture provides both filtered
+colour and raw data. When only one fits, both use the original chain.
+Cutout and soft-card colours use the accepted base texel to avoid bleeding
+from transparent neighbours.
 
 For one-sided panels, `PtScene.rect_record` measures reach from each point
 on the emitter. Its third row ends in `-3.25` and the second row stores
