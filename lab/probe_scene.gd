@@ -251,6 +251,10 @@ func _run() -> void:
 		printerr("CHECK FAIL roughness and metallic texture packing")
 		quit(1)
 		return
+	if not _orm_finish():
+		printerr("CHECK FAIL packed ORM channels or raster restoration")
+		quit(1)
+		return
 	if not _material_finish():
 		printerr("CHECK FAIL authored reflectance and normal map strength")
 		quit(1)
@@ -798,6 +802,47 @@ func _finish_maps() -> bool:
 	material.roughness_texture = packed
 	material.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_GREEN
 	return Scene.finish_texture(material).get_image().get_data() == PackedByteArray([0, 12, 255, 0, 11, 255])
+
+func _orm_finish() -> bool:
+	var material := ORMMaterial3D.new()
+	var pixels := Image.create_empty(4, 4, false, Image.FORMAT_RGBA8)
+	pixels.fill(Color(0.1, 0.4, 0.8))
+	var authored := ImageTexture.create_from_image(pixels)
+	material.orm_texture = authored
+	# These hidden StandardMaterial controls have no effect on Godot's ORM shader.
+	material.roughness = 0.25
+	material.metallic_specular = 0.8
+	var look := Scene.look_of(material)
+	if look.finish_texture != authored or look.roughness != 1.0 or look.metallic != 1.0 or not is_equal_approx(look.f0, 0.04): return false
+	var contract := Tracer.Contract.new()
+	contract.apply(null)
+	contract.add_material(material)
+	var neutral := material.orm_texture
+	var ok := neutral != null and neutral != authored and neutral.get_image().get_pixel(0, 0) == Color.RED
+	ok = ok and Scene.look_of(material) == look and Scene.finish_texture(material) == authored
+	var copy := material.duplicate() as ORMMaterial3D
+	contract.add_material(copy)
+	ok = ok and Scene.look_of(copy) == look
+	var empty := ORMMaterial3D.new()
+	contract.add_material(empty)
+	ok = ok and empty.orm_texture == neutral and Scene.finish_texture(empty) == null
+	# A live edit takes precedence over the stored map, even if it removes it.
+	material.orm_texture = null
+	ok = ok and Scene.finish_texture(material) == null
+	var replacement := ImageTexture.create_from_image(pixels)
+	material.orm_texture = replacement
+	ok = ok and Scene.finish_texture(material) == replacement
+	contract.undo()
+	ok = ok and material.orm_texture == replacement and copy.orm_texture == authored and empty.orm_texture == null
+	ok = ok and not copy.has_meta("pt_tagged") and material.roughness == 0.25
+	# Editing with tracing off establishes the next baseline.
+	material.orm_texture = authored
+	contract.apply(null)
+	contract.add_material(material)
+	ok = ok and Scene.finish_texture(material) == authored
+	material.orm_texture = null
+	contract.undo()
+	return ok and material.orm_texture == null
 
 func _material_finish() -> bool:
 	var tracer := Tracer.new()

@@ -392,7 +392,9 @@ static func glow_reach(radiance: Color, area: float, least := 0.01) -> float:
 ## pt_contract.gd has its finish set aside).
 static func look_of(material: BaseMaterial3D) -> Dictionary:
 	if material == null: return {}
-	var finish: Array = material.get_meta("pt_tagged", [material.roughness, material.metallic, material.metallic_specular])
+	# ORM supplies roughness and metallic directly and leaves specular at 0.5.
+	var finish: Array = material.get_meta("pt_tagged", [1.0, 1.0, 0.5] if material is ORMMaterial3D
+		else [material.roughness, material.metallic, material.metallic_specular])
 	# Forward+ squares the specular control when converting it to dielectric F0.
 	var specular := float(finish[2])
 	var look := {"texture": material.albedo_texture, "tint": material.albedo_color.srgb_to_linear(),
@@ -515,7 +517,7 @@ static func record(layer: int, emission_layer: int, flags: int, tint: Color, cut
 ## A material's roughness and metallic maps as one texture (green, blue); null
 ## when it has neither.
 static func finish_texture(material: BaseMaterial3D) -> Texture2D:
-	if material is ORMMaterial3D: return (material as ORMMaterial3D).orm_texture
+	if material is ORMMaterial3D: return Contract.saved_orm(material)
 	var rough := material.roughness_texture
 	var metal := material.metallic_texture
 	if rough == null and metal == null: return null

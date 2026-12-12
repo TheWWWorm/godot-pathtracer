@@ -33,6 +33,7 @@ var keep_layers := 0
 var blended_light: Variant = null
 const SCREEN_EFFECTS: Array[StringName] = [&"ssao_enabled", &"ssil_enabled", &"sdfgi_enabled", &"ssr_enabled", &"volumetric_fog_enabled"]
 var _environment: Environment
+var _neutral_orm: ImageTexture
 var _saved := {}
 var _lights := {}      # instance id -> Light3D
 var _materials := {}   # instance id -> WeakRef: those freed meanwhile need not stay for this
@@ -86,9 +87,12 @@ static func _restore_material(held: WeakRef) -> void:
 	var finish: Array = base.get_meta("pt_tagged")
 	# Restore only values still set by the contract. A game can edit
 	# a shared material before requesting a refresh.
-	if base.roughness == 0.0: base.roughness = finish[0]
-	if base.metallic == 0.0: base.metallic = finish[1]
-	if base.metallic_specular == 0.0: base.metallic_specular = finish[2]
+	if base is ORMMaterial3D and finish.size() == 5:
+		if base.orm_texture == finish[4]: base.orm_texture = finish[3]
+	else:
+		if base.roughness == 0.0: base.roughness = finish[0]
+		if base.metallic == 0.0: base.metallic = finish[1]
+		if base.metallic_specular == 0.0: base.metallic_specular = finish[2]
 	base.remove_meta("pt_tagged")
 	if not base.has_meta("pt_glass_look"): return
 	var glass: Array = base.get_meta("pt_glass_look")
@@ -97,6 +101,12 @@ static func _restore_material(held: WeakRef) -> void:
 	if not base.refraction_enabled: base.refraction_enabled = glass[2]
 	if glass.size() > 3 and glass[3] and base.get_meta("pt_glass", -1.0) == 1.5: base.remove_meta("pt_glass")
 	base.remove_meta("pt_glass_look")
+
+static func saved_orm(base: ORMMaterial3D) -> Texture2D:
+	if base.has_meta("pt_tagged"):
+		var finish: Array = base.get_meta("pt_tagged")
+		if finish.size() == 5 and base.orm_texture == finish[4]: return finish[3]
+	return base.orm_texture
 
 ## The ambient light as authored (linear), as Godot would work it out. sky_mean:
 ## the mean radiance of the environment's sky, where that gives the ambient
@@ -176,7 +186,7 @@ func remove_geometry(node: GeometryInstance3D) -> void:
 static func is_glass(base: BaseMaterial3D) -> bool:
 	return base.has_meta("pt_glass") or (base.refraction_enabled and base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED)
 
-## Lit opaque, cutout or glass StandardMaterial3Ds only.
+## Lit opaque, cutout or glass StandardMaterial3Ds and ORMMaterial3Ds.
 func add_material(material: Material) -> void:
 	_register(material, 0)   # explicitly registered materials stay until undo()
 
@@ -208,6 +218,17 @@ func _tag(base: BaseMaterial3D) -> void:
 		base.albedo_color = Color.BLACK
 	elif base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED and base.transparency != BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR:
 		_blend(base)
+		return
+	if base is ORMMaterial3D:
+		# Godot reads G and B directly. Keep AO at one, roughness and metallic
+		# at zero. Store both textures so duplicates can restore themselves.
+		if _neutral_orm == null:
+			var pixel := Image.create_empty(1, 1, false, Image.FORMAT_RGBA8)
+			pixel.fill(Color.RED)
+			_neutral_orm = ImageTexture.create_from_image(pixel)
+		base.set_meta("pt_tagged", [1.0, 1.0, 0.5, base.orm_texture, _neutral_orm])
+		base.orm_texture = _neutral_orm
+		_hold(base)
 		return
 	base.set_meta("pt_tagged", [base.roughness, base.metallic, base.metallic_specular])
 	_hold(base)

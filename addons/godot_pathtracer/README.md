@@ -30,7 +30,7 @@ Nothing registers a global class or an autoload: `preload` what you need.
     tracer.start(world, camera, environment, sun)   # stop() puts the raster light back
 
 It traces `MeshInstance3D`s with lit, opaque, cutout or glass
-`StandardMaterial3D`s, omni and spot lights and one sun. Skinned meshes are
+`StandardMaterial3D`s or `ORMMaterial3D`s, omni and spot lights and one sun. Skinned meshes are
 skinned on the GPU with four or eight weights per vertex. Instances of the
 same surface share rest positions, bone indices and weights. Each keeps its
 own bind matrices and animated vertices. Active blend shapes are baked
@@ -74,6 +74,7 @@ edit it while tracing is paused so the collector can distinguish the edit.
 | Emission | Up to `glow_limit` eligible surfaces act as lamps. Samples inside alpha-scissor holes contribute no light. Reach is measured from the sampled point on the surface. Other surfaces still emit light when a ray hits them. |
 | Normal, roughness and metallic maps | Reflections use the authored normal strength, including zero and negative values. Materials share the same texture layer at different strengths. |
 | Metallic specular | The dielectric reflectance at normal incidence is `0.16 * metallic_specular²`, matching Godot 4.8 Forward+. |
+| Packed ORM texture | Roughness comes from green and metallic from blue. The raster uses a temporary neutral texture while tracing. Stopping tracing restores the original map unless the game replaced it. |
 | A sky in the environment | What escaping rays and mirrors see |
 | The material meta `pt_glass` | Glass or water of that refractive index (1.5, 1.33); 0 is a flat pane. Its albedo colours what is behind it. Refraction switched on in a transparent material does the same |
 | The material meta `pt_native` | Its textures kept at their own size rather than resized to `layer_size`; the setup needs `sheets` |

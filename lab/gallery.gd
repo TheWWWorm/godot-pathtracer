@@ -35,6 +35,7 @@ func _run_features() -> void:
 		return
 	if "--material-finish" in OS.get_cmdline_user_args():
 		await _check_reflected_finish()
+		await _check_orm_finish()
 		_finish()
 		return
 	if "--deform-shadow" in OS.get_cmdline_user_args():
@@ -110,6 +111,7 @@ func _run_features() -> void:
 	await _check_glass()
 	await _check_maps()
 	await _check_reflected_finish()
+	await _check_orm_finish()
 	await _check_native()
 	await _check_colour_mips()
 	await _check_soft_cards()
@@ -1689,6 +1691,30 @@ func _check_maps() -> void:
 			_result("uneven scale preserves mapped normals at x=%s y=%s" % [axis.x, axis.y], worst < 0.04, "worst %.2f of 255" % (worst * 255.0))
 	_sun.rotation_degrees = Vector3(-55, 30, 0)
 	_result("a normal map turns a surface to the light", lit[2] > lit[1] * 1.1 and lit[0] < lit[1] * 0.9, "%.3f left, %.3f flat, %.3f right" % lit)
+
+## The raster sees a neutral finish while the tracer reads the authored G/B channels.
+func _check_orm_finish() -> void:
+	await _clear(0.0, Color.BLACK)
+	_look(Vector3.ZERO, Vector3.FORWARD)
+	var material := ORMMaterial3D.new()
+	var pixels := Image.create_empty(8, 8, false, Image.FORMAT_RGBA8)
+	pixels.fill(Color(0.1, 0.4, 0.8))
+	var authored := ImageTexture.create_from_image(pixels)
+	material.orm_texture = authored
+	_put(_box_mesh(Vector3(8, 8, 0.1)), material, Vector3(0, 0, -2))
+	if not await _trace(12, {"layer_size": 8, "defines": "#define PT_REQUIRE_TAG 1", "hooks": """
+#define PT_HOOK_SHINE
+vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state) {
+	return vec3(s.roughness, s.metal, s.f0);
+}
+"""}): return
+	var rough := await _history_red()
+	var metal := await _history_red("specular", 1)
+	var f0 := await _history_red("specular", 2)
+	_result("ORM finish survives the raster contract", absf(rough - 0.4) < 0.015 and absf(metal - 0.8) < 0.015
+		and absf(f0 - 0.04) < 0.001, str([rough, metal, f0]))
+	_tracer.stop()
+	_result("ORM texture returns to the raster", material.orm_texture == authored)
 
 ## A flat mirror facing the camera sees a mapped card behind the eye.
 ## Red measures normal-incidence reflectance, green and blue the direction
