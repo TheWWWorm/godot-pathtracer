@@ -29,6 +29,10 @@ func _process(_delta: float) -> void:
 
 func _run_features() -> void:
 	await _frames(10)
+	if "--bounce-sampling" in OS.get_cmdline_user_args():
+		await _check_bounce_sampling()
+		_finish()
+		return
 	if "--fullbright" in OS.get_cmdline_user_args():
 		await _check_stop_black()
 		await _check_glass_bounce()
@@ -79,6 +83,7 @@ func _run_features() -> void:
 	await _check_stop_black()
 	await _check_hdr_history()
 	await _check_path_weight()
+	await _check_bounce_sampling()
 	await _check_glow()
 	await _check_glow_mask()
 	await _check_posed_glow()
@@ -708,6 +713,70 @@ vec3 pt_hook_lighting(PtSurface s, PtLight light) { return weight_seen; }
 	var sample := await _centre_light_halves()
 	var mean := (sample[0] + sample[1]) * 0.5
 	_result("diffuse hooks see survival-adjusted RGB weights", mean.distance_to(Vector3(0.25, 0.125, 0.0625)) < 0.02, str(mean))
+
+## Two opposing white walls. A cosine ray has probability 1/2 of falling
+## within 45 degrees of the normal, and 1/2 of going right. Independent
+## bounces should meet either test twice with probability 1/4 per pixel.
+func _check_bounce_sampling() -> void:
+	await _clear(0.0, Color.BLACK)
+	_look(Vector3.ZERO, Vector3.FORWARD)
+	for z: float in [-0.5, 0.5]:
+		_put(_box_mesh(Vector3(200, 200, 0.1)), _material(Color.WHITE), Vector3(0, 0, z))
+	var history: int = _tracer.history
+	var samples: int = _tracer.samples
+	var bounces: int = _tracer.bounces
+	_tracer.history = 512
+	_tracer.samples = 4
+	_tracer.bounces = 2
+	if await _trace(6, {"specular": false, "hooks": """
+int hits = 0;
+vec2 first_direction;
+#define PT_HOOK_HIT
+void pt_hook_hit(inout PtHit h) {
+	vec2 direction = step(vec2(0.70710678, 0.0), vec2(abs(h.direction.z), h.direction.x));
+	if (++hits == 1) {
+		first_direction = direction;
+		h.albedo = vec3(1.0);
+	} else {
+		h.emission = vec3(first_direction * direction, first_direction.x * direction.y);
+		h.albedo = vec3(0.0);
+	}
+}
+#define PT_HOOK_SKY
+vec3 pt_hook_sky(vec3 direction, bool mirrored) { return vec3(0.0); }
+"""}):
+		await _bounce_error(0.10)
+		await _traced(56)
+		await _bounce_error(0.035)
+	_tracer.stop()
+	_tracer.history = history
+	_tracer.samples = samples
+	_tracer.bounces = bounces
+
+func _bounce_error(limit: float) -> void:
+	var effect: Effect = _tracer._effect
+	var sample := {}
+	RenderingServer.call_on_render_thread(func() -> void:
+		var rd := RenderingServer.get_rendering_device()
+		var texture := effect.image("light")
+		var format := rd.texture_get_format(texture)
+		var data := rd.texture_get_data(texture, 0)
+		var squared := Vector3.ZERO
+		var frames := 0.0
+		for y in range(-32, 32):
+			for x in range(-32, 32):
+				var offset := ((format.height / 2 + y) * format.width + format.width / 2 + x) * 8
+				var value := Vector3(data.decode_half(offset), data.decode_half(offset + 2), data.decode_half(offset + 4))
+				var error := value - Vector3.ONE * 0.25
+				squared += error * error
+				frames += data.decode_half(offset + 6)
+		sample.rms = Vector3(sqrt(squared.x), sqrt(squared.y), sqrt(squared.z)) / 64.0
+		sample.frames = frames / 4096.0
+	)
+	await _frames(2)
+	var rms: Vector3 = sample.rms
+	_result("two diffuse directions converge independently after %.0f samples" % sample.frames,
+		rms[rms.max_axis_index()] < limit, "per-pixel RMS " + str(rms))
 
 ## Glowing things light the scene as much as before, with less noise.
 func _check_glow() -> void:

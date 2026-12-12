@@ -985,16 +985,18 @@ bool occluded(vec3 origin, vec3 direction, float max_distance, uint mask) {
 	return true;
 }
 
-// Random numbers that fill their range evenly over the frames (Roberts' R2
-// points, in pairs): each pair starts at its own place and takes the frames
-// in its own order, so that they do not march in step. state counts the
-// numbers drawn for a pixel.
+// Roberts' R2 points, with a pixel-specific start and a separate odd stride
+// for each pair of draws. Reordering just the low bits of the sample index
+// leaves successive bounce directions correlated over long histories.
 uint pt_sample = 0u;
 
 float random(inout uint state) {
-	uint h = (pt_seed ^ ((state >> 1u) * 0x9e3779b9u)) * 0x846ca68bu;
+	uint pair = state >> 1u;
+	uint h = (pt_seed ^ (pair * 0x9e3779b9u)) * 0x846ca68bu;
 	h ^= h >> 15;
-	uint turn = pt_sample ^ (h >> 26);
+	// Chosen for even coverage within and across pairs at short histories.
+	// An odd multiplier visits every 32-bit sample index before repeating.
+	uint turn = pt_sample * (26793u ^ ((pair * 13002u) & 65535u));
 	uint x = (state & 1u) == 0u ? h * 0x2c1b3c6du + turn * 3242174889u : h * 0x7feb352du + turn * 2447445414u;
 	state++;
 	return float(x >> 8) / 16777216.0;

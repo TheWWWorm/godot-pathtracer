@@ -188,6 +188,13 @@ func _run() -> void:
 		printerr("CHECK FAIL deferred transform and shadow updates on hidden meshes")
 		quit(1)
 		return
+	var recycle_ok := _recycle_maps()
+	var finish_ok := _shared_finish()
+	var prepared_ok := _prepared_emission()
+	if not recycle_ok or not finish_ok or not prepared_ok:
+		printerr("CHECK FAIL texture recycling %s, finish sharing %s, prepared emission %s" % [recycle_ok, finish_ok, prepared_ok])
+		quit(1)
+		return
 	if not _texture_mean() or not _emission_reads():
 		printerr("CHECK FAIL linear texture mean and emitter radiance")
 		quit(1)
@@ -329,6 +336,87 @@ class CountedMap extends Texture2D:
 	func _get_image() -> Image:
 		reads += 1
 		return pixels
+
+	func _get_width() -> int: return pixels.get_width()
+	func _get_height() -> int: return pixels.get_height()
+
+func _recycle_maps() -> bool:
+	var ok := true
+	for native: bool in [false, true]:
+		var effect := Effect.new({"layers": 2, "layer_size": 4, "sheets": 2, "sheet_size": 8})
+		var scene := Scene.new(effect)
+		var shared := CountedMap.new()
+		var look := {"texture": CountedMap.new(), "native": native}
+		if native:
+			look.emission_texture = shared
+			look.emission_energy = 1.0
+		else: look.normal_texture = shared
+		var id := scene.surface("pair", BoxMesh.new(), 0, look)
+		var before: PackedByteArray = scene.take_ops()[1][2]
+		effect._take_uploads()
+		look.texture = CountedMap.new()
+		scene.set_look(id, look)
+		var after: PackedByteArray = scene.take_ops()[0][2]
+		var uploads := effect._take_uploads()
+		print("MEASURE replacing albedo, native %s, retained map reads %d, uploads %d" % [native, shared.reads, uploads.size()])
+		ok = ok and shared.reads == 1 and uploads.size() == 1 and before == after
+		scene.release(id)
+		ok = ok and scene.layer_count() == 0
+	return ok
+
+func _shared_finish() -> bool:
+	var ok := true
+	for metallic: bool in [true, false]:
+		var source := CountedMap.new()
+		var first := StandardMaterial3D.new()
+		var second := StandardMaterial3D.new()
+		if metallic:
+			first.metallic_texture = source
+			second.metallic_texture = source
+			second.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_ALPHA
+		else:
+			first.roughness_texture = source
+			second.roughness_texture = source
+			second.metallic_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_ALPHA
+		var effect := Effect.new({"layers": 2, "layer_size": 4})
+		var scene := Scene.new(effect)
+		var old: Texture2D
+		for colour: Color in [Color.BLACK, Color.WHITE]:
+			source.pixels.fill(colour)
+			source.emit_changed()
+			var a := Scene.finish_texture(first)
+			var b := Scene.finish_texture(second)
+			var x := scene.surface("a", BoxMesh.new(), 0, {"finish_texture": a})
+			var y := scene.surface("b", BoxMesh.new(), 0, {"finish_texture": b})
+			var uploads := effect._take_uploads()
+			print("MEASURE shared finish, metallic %s, cumulative reads %d, uploads %d" % [metallic, source.reads, uploads.size()])
+			ok = ok and a == b and a != old and uploads.size() == 1 and scene.layer_count() == 1
+			old = a
+			scene.release(x)
+			scene.release(y)
+		ok = ok and source.reads == 2 and scene.layer_count() == 0
+	return ok
+
+func _prepared_emission() -> bool:
+	var ok := true
+	for replace: bool in [false, true]:
+		var source := CountedMap.new()
+		source.pixels.fill(Color.RED)
+		var look := {"emission_texture": source, "emission_energy": 1.0}
+		Tracer._radiance(look)
+		var current := CountedMap.new() if replace else source
+		current.pixels.fill(Color.BLUE)
+		if not replace: current.emit_changed()
+		look.emission_texture = current
+		look.texture = current
+		var effect := Effect.new({"layers": 1, "layer_size": 4})
+		var scene := Scene.new(effect)
+		scene.surface("lamp", BoxMesh.new(), 0, look)
+		var uploads := effect._take_uploads()
+		var reads := source.reads + (current.reads if replace else 0)
+		print("MEASURE prepared emission, replaced %s, reads %d, uploads %d" % [replace, reads, uploads.size()])
+		ok = ok and uploads.size() == 1 and uploads[0][2][2] == 255 and reads == 2 and not look.has("_emission_image")
+	return ok
 
 func _emission_reads() -> bool:
 	for shared in [false, true]:

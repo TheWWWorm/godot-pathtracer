@@ -173,6 +173,9 @@ func set_look(id: int, look: Dictionary) -> void:
 	if not _users.has(id): return
 	if look.get("gives_light", false) != _glowing.has(id): look = look.merged({"gives_light": _glowing.has(id)}, true)
 	var before: Array = _held.get(id, [])
+	if before.size() > 1 and ((_next_layer >= _effect.layers and _free_layers.is_empty()) \
+			or (_effect.sheets > 0 and _next_sheet >= _effect.sheets and _free_sheets.is_empty())):
+		before = _recycle_order(before, look)
 	var made := _material(look, _shades.get(id, Color.WHITE), before)
 	_held[id] = made[1]
 	for layer: int in before: _release_layer(layer)
@@ -419,8 +422,12 @@ func _material(look: Dictionary, shade := Color.WHITE, before := []) -> Array:
 	var texture: Texture2D = look.get("texture")
 	var native: bool = look.get("native", false)
 	var emission_texture: Texture2D = look.get("emission_texture")
-	var prepared: Image = look.get("_emission_image")
-	if prepared != null: look.erase("_emission_image")
+	var prepared: Image
+	if look.has("_emission_image"):
+		var saved: Array = look["_emission_image"]
+		look.erase("_emission_image")
+		if emission_texture != null and saved[0] == emission_texture.get_instance_id() and saved[1] == _texture_revision(emission_texture):
+			prepared = saved[2]
 	var albedo := _layer(texture, native, before, prepared if texture == emission_texture else null)
 	if albedo[0] >= 0: held.append(albedo[0])
 	var tint: Color = look.get("tint", Color.WHITE)
@@ -481,7 +488,7 @@ static func finish_texture(material: BaseMaterial3D) -> Texture2D:
 	var metal := material.metallic_texture
 	if rough == null and metal == null: return null
 	var key := [rough.get_instance_id() if rough != null else 0, metal.get_instance_id() if metal != null else 0,
-		material.roughness_texture_channel, material.metallic_texture_channel]
+		material.roughness_texture_channel if rough != null else -1, material.metallic_texture_channel if metal != null else -1]
 	var revision := _texture_revision(rough) + _texture_revision(metal)
 	if _finish_cache.has(key) and _finish_cache[key][0] == revision: return _finish_cache[key][1]
 	# Packed maps often supply both channels. Read and resize them once.
@@ -570,6 +577,25 @@ static func _texture_changed(id: int) -> void:
 static func look_hash(look: Dictionary) -> int:
 	return look.hash() + _texture_revision(look.get("texture")) + _texture_revision(look.get("emission_texture")) \
 		+ _texture_revision(look.get("finish_texture")) + _texture_revision(look.get("normal_texture"))
+
+# _recycle takes from the back. Keep unchanged maps at the front so an
+# albedo miss won't evict a normal or emission map we have yet to visit.
+func _recycle_order(before: Array, look: Dictionary) -> Array:
+	var keep := []
+	var spare := []
+	var native: bool = look.get("native", false)
+	var emission: Texture2D = look.get("emission_texture") if float(look.get("emission_energy", 0.0)) > 0.0 else null
+	for layer: int in before:
+		var key: Array = _layer_textures[layer]
+		var source: Texture2D = key[0]
+		var colour: bool = source == look.get("texture") or source == emission
+		var map: bool = source == look.get("normal_texture") or source == look.get("finish_texture")
+		# Native colour maps may have fallen back to regular layers.
+		var needed: bool = (native and colour) if key[2] else (map or colour)
+		if needed and key[1] == _texture_revision(source): keep.append(layer)
+		else: spare.append(layer)
+	keep.append_array(spare)
+	return keep
 
 # At capacity a replacement can reuse its own old slots. Only surrender the
 # old references on a miss so unchanged maps need no new upload.
@@ -692,10 +718,10 @@ static func linear_mean(image: Image) -> Color:
 static func average(texture: Texture2D, lamp: Variant = null) -> Color:
 	var id := texture.get_instance_id()
 	if _average_cache.has(id): return _average_cache[id]
-	_texture_revision(texture)
+	var revision := _texture_revision(texture)
 	var image := _plain(texture)
 	var result := linear_mean(image) if image != null else Color.WHITE
-	if lamp != null: lamp["_emission_image"] = image
+	if lamp != null and image != null: lamp["_emission_image"] = [id, revision, image]
 	_average_cache[id] = result
 	return result
 
