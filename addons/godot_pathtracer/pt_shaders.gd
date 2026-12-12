@@ -1399,7 +1399,18 @@ vec3 hit_light(inout Payload hit, vec3 o, vec3 d, float open, bool mirrored, ino
 	float nl = dot(h.normal, frame.sun_direction.xyz);
 	float level;
 	vec3 unused_specular;
-	incoming += lit_by_one(q, h.normal, RAY_ALL, state, level, -d, 0.0, 0.04, unused_specular, nl > 0.0 && frame.sun_color.w > 0.5 ? pt_hook_sun(nl, h.slot) : vec3(0.0));
+	vec3 sampled = lit_by_one(q, h.normal, RAY_ALL, state, level, -d, 0.0, 0.04, unused_specular, nl > 0.0 && frame.sun_color.w > 0.5 ? pt_hook_sun(nl, h.slot) : vec3(0.0));
+#ifdef PT_REFLECTED_DIFFUSE_LIMIT
+	// A trim surface close to a large emitter can return rare, very
+	// bright one-light samples. Bound that estimate before accumulation,
+	// leaving the reflected sky, visible emission and glass transmission alone.
+	if (mirrored) {
+		vec3 diffuse = h.albedo * sampled;
+		float peak = max(diffuse.r, max(diffuse.g, diffuse.b));
+		sampled *= min(1.0, PT_REFLECTED_DIFFUSE_LIMIT / max(peak, 1e-6));
+	}
+#endif
+	incoming += sampled;
 	return h.emission + h.albedo * incoming;
 }
 

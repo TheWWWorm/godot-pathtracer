@@ -53,6 +53,7 @@ func _run_features() -> void:
 	if "--reflection-motion" in OS.get_cmdline_user_args():
 		await _check_reflection_motion()
 		await _check_specular_noise()
+		await _check_reflected_diffuse()
 		_finish()
 		return
 	if "--lamp-grid" in OS.get_cmdline_user_args():
@@ -486,6 +487,33 @@ vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state) {
 	_result("isolated shine is limited in the composite", impulse < 0.12, str(impulse))
 	_result("a narrow coherent highlight survives", line > 0.8, str(line))
 	_result("specular history stays unclipped", absf(raw - 8.0) < 0.01, str(raw))
+	_tracer.stop()
+
+# The mirror sees a lit panel behind the camera. Red/green come from the
+# one-light estimator, blue from emission. Only the former should be bounded.
+func _check_reflected_diffuse() -> void:
+	await _clear(0.0, Color.BLACK)
+	_put(_box_mesh(Vector3(12, 12, 0.1)), _material(Color.WHITE, 0.02, 1.0), Vector3(0, 0, -4))
+	_put(_box_mesh(Vector3(12, 12, 0.1)), _material(Color.WHITE), Vector3(0, 0, 2))
+	_look(Vector3.ZERO, Vector3.FORWARD)
+	var lamp := OmniLight3D.new()
+	lamp.light_specular = 0.0
+	lamp.omni_range = 10.0
+	_stage.add_child(lamp)
+	if not await _trace(24, {"defines": "#define PT_REFLECTED_DIFFUSE_LIMIT 0.16", "hooks": """
+#define PT_HOOK_HIT
+void pt_hook_hit(inout PtHit h) {
+	h.albedo = vec3(1.0, 0.5, 0.0);
+	h.emission = vec3(0.0, 0.0, 1.0);
+}
+#define PT_HOOK_LAMPS
+vec3 pt_hook_lamps(vec3 received, float level) { return vec3(8.0); }
+"""}): return
+	var r := await _history_red()
+	var g := await _history_red("specular", 1)
+	var b := await _history_red("specular", 2)
+	_result("reflected diffuse cap retains colour and emission",
+		b > 0.8 and absf(r - 0.16 * b) < 0.01 and absf(g - 0.08 * b) < 0.01, str([r, g, b]))
 	_tracer.stop()
 
 func _check_mirror_lamp() -> void:
