@@ -104,7 +104,7 @@ The look is changed from outside, by the setup given to `Effect.new(setup)`:
 | `denoiser` | An object that smooths the picture in the addon's place |
 | `guides` | `true` to leave a denoiser that wants guides (DLSS Ray Reconstruction) the image `material`: roughness, metal, f0 and the reflection ray's length a pixel. With `view_flags` 1 and `filter_passes` 0 the light reaches the composite as traced |
 | `motion` | `false` to do without motion vectors |
-| `vertices`, `corners`, `objects`, `lights`, `layers`, `layer_size` | Budgets. With `lights` set to 16 or fewer, the standard shader visits lights directly. Setups without ray hooks or a `PT_LAMP_CELLS` override also skip grid compilation, 32 KiB of storage and grid updates. |
+| `vertices`, `corners`, `objects`, `lights`, `layers`, `layer_size` | Budgets. The 16-bit slot index limits `objects` to 65,536 distinct surfaces. Instances can share a surface. With `lights` set to 16 or fewer, the standard shader visits lights directly. Setups without ray hooks or a `PT_LAMP_CELLS` override also skip grid compilation, 32 KiB of storage and grid updates. |
 | `glows` | `true` to sample glowing surfaces as lamps (`frame.glows`). Each uses two entries in the `lights` budget, one for the lamp and one for its transform. `pt_tracer.gd` enables this by default. |
 | `specular` | Defaults to `true`. Set to `false` for matte scenes or games that include highlights in their own lighting. This enables `PT_MATTE`, skips the reflection blur and saves 16 bytes per lighting cell. The `specular` image is unavailable and the `SHINE` and `HAZE` hooks cannot be used. |
 | `sheets`, `sheet_size` | Room for that many textures kept at their own size (sprite sheets) |
@@ -205,6 +205,7 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `MOVING_HISTORY` | 4.0 | Frames of light kept on something that moves |
 | `STIR_HISTORY` | 3.0 | Frames of light kept where something that moves throws its shadow. More is smoother and trails longer |
 | `PT_STIRS` | 1 | Set to 0 to skip tracking shadows of moving objects, at the cost of longer shadow trails under lamps |
+| `PT_LAST_BLOCKER` | `PT_STIRS` | Remember which resting object blocked a lamp so its shadow can clear as soon as it moves. Set to 0 if a custom denoiser reads raw sun visibility and age from the first two channels of the sun history. The fourth channel always holds the second moment. |
 | `PT_REUSE_FALLOFF` | 0 | Set to 1 to reuse the selected lamp's falloff during shading. Use this when the falloff hook has no side effects and returns the same value throughout each lamp search. |
 | `PT_SPEC_OUTLIERS` | 1 | Limit isolated bright specular samples in the composite. At reduced resolution with `PT_STABLE_CELLS`, the default 3×3 blur checks each cell against its neighbours before reconstruction, preserving narrow highlights. Custom blur radii skip that check on this path. Set to 0 to keep single-cell glints. Raw specular history and guides remain available to custom denoisers. |
 | `SPEC_HISTORY` | 12.0 | Maximum accumulated samples for glossy reflections and stationary mirrors |

@@ -82,6 +82,7 @@ class TrackedMesh:
 	var branch: int
 	var transform := Transform3D.IDENTITY
 	var still := 0   # visible frames at the same transform, -1 while hidden
+	var moving_at := -1   # first surface in the previous moving list
 	var held := false
 	var animated := false
 	var rig: RigPose
@@ -438,6 +439,9 @@ func _take(mi: MeshInstance3D) -> void:
 	object.mesh_id = mi.mesh.get_instance_id()
 	object.surfaces = surfaces
 	object.shadow_mode = shadow_mode
+	# After tracing has begun, a newly acquired caster is like one that
+	# was hidden. It can reuse a resting slot without a geometry upload.
+	if _contract.applied and mask != Effect.RAY_SHADELESS: object.still = -1
 	object.branch = _branch(mi)
 	object.animated = not skinned.is_empty() or morphs
 	if not skinned.is_empty():
@@ -547,12 +551,14 @@ func _snapshot() -> Array:
 				if object.held: _changed_branches[object.branch] = true
 		if object.animated: _animate(object, mi)
 		var transform := mi.get_global_transform_interpolated()   # as the raster draws it
-		# A held instance has no previous transform in the moving list.
-		if changed_shadow or (object.held and transform != object.transform):
+		var moved := transform != object.transform
+		# The render thread compares transforms by list position. A held
+		# mesh or one shifted by a preceding departure needs a notification.
+		if changed_shadow or (moved and (object.held or (object.moving_at >= 0 and object.moving_at != moving.size()))):
 			for made: Array in object.surfaces:
 				if made[2] != Effect.RAY_GLASS: _scene.stir(made[0])
 			if object.still < 0: object.still = 0
-		if transform == object.transform:
+		if not moved:
 			# A held mesh may still animate, but its instance is already in the branch.
 			if object.held: continue
 			object.still += 1
@@ -563,6 +569,7 @@ func _snapshot() -> Array:
 			object.held = settled
 			_changed_branches[object.branch] = true
 		if not settled:
+			object.moving_at = moving.size()
 			for made: Array in object.surfaces: moving.append([made[0], transform, made[2]])
 	if not _changed_branches.is_empty(): _hold()
 	var frame := _frame()

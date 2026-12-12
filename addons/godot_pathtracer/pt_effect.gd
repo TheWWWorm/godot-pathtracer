@@ -65,6 +65,7 @@ const Ranges := preload("pt_ranges.gd")
 const Mips := preload("pt_mips.gd")
 
 const SLOT_BYTES := 80
+const MAX_SLOTS := 1 << 16   # instance_slot() reserves the upper eight bits for the game
 const STIRS := 1 << 20   # pt_shaders.gd SLOT_STIRS (where the record, until it is sent, has SURFACE_PRIMARY_CULL_BACK)
 const STIR_FOR := 20     # frames it stays
 const LIGHT_FLOATS := 16
@@ -297,7 +298,7 @@ func _init(setup := {}) -> void:
 	enabled = false
 	_vertex_capacity = int(setup.get("vertices", _vertex_capacity))
 	_corner_capacity = int(setup.get("corners", _corner_capacity))
-	object_capacity = int(setup.get("objects", object_capacity))
+	object_capacity = mini(MAX_SLOTS, int(setup.get("objects", object_capacity)))
 	light_limit = int(setup.get("lights", light_limit))
 	layer_size = int(setup.get("layer_size", layer_size))
 	layers = int(setup.get("layers", layers))

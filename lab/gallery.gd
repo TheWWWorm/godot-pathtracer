@@ -41,6 +41,7 @@ func _run_features() -> void:
 	if "--deform-shadow" in OS.get_cmdline_user_args():
 		await _check_deform_shadow()
 		await _check_cutout_shadow()
+		await _check_shared_shadow()
 		_finish()
 		return
 	if "--bounce-sampling" in OS.get_cmdline_user_args():
@@ -103,6 +104,7 @@ func _run_features() -> void:
 	await _check_posed_glow()
 	await _check_deform_shadow()
 	await _check_cutout_shadow()
+	await _check_shared_shadow()
 	await _check_lamp_history()
 	await _check_lamp_colour()
 	await _check_lamp_grid()
@@ -305,14 +307,14 @@ func _check_sky() -> void:
 	_result("the sky lights what is under it", absf(lit.g - 0.5) < 0.04, "%.3f of 0.500" % lit.g)
 	_environment.background_mode = Environment.BG_COLOR
 
-func _history_red(channel := "specular", component := 0) -> float:
+func _history_red(channel := "specular", component := 0, column := 0.5) -> float:
 	var effect: Effect = _tracer._effect
 	var sample := {}
 	RenderingServer.call_on_render_thread(func() -> void:
 		var rd := RenderingServer.get_rendering_device()
 		var texture := effect.image(channel)
 		var format := rd.texture_get_format(texture)
-		var offset := ((format.height / 2) * format.width + format.width / 2) * 8
+		var offset := ((format.height / 2) * format.width + int(format.width * column)) * 8
 		sample.level = rd.texture_get_data(texture, 0).decode_half(offset + component * 2)
 	)
 	await _frames(2)
@@ -1375,6 +1377,64 @@ func _check_cutout_shadow() -> void:
 			await _traced(50)
 	_tracer.stop()
 	_tracer.bounces = bounces
+
+## A second instance can cast or stop casting without changing a single
+## vertex. A green sun and a red lamp let us check both histories at once.
+func _check_shared_shadow() -> void:
+	await _clear(1.0, Color.BLACK)
+	var sun_colour := _sun.light_color
+	var sun_turn := _sun.rotation
+	_sun.light_color = Color.GREEN
+	_sun.rotation = Vector3.ZERO
+	_look(Vector3(0, 0, 4), Vector3.ZERO)
+	_put(_box_mesh(Vector3(10, 10, 0.2)), _material(Color.WHITE), Vector3(0, 0, -0.1))
+	var lamp := OmniLight3D.new()
+	lamp.position = Vector3(2, 0, 2)
+	lamp.light_color = Color.RED
+	lamp.light_energy = 10
+	lamp.omni_range = 8
+	_stage.add_child(lamp)
+	var bounces := _tracer.bounces
+	_tracer.bounces = 0
+	if await _trace(48, {"objects": 65536, "specular": false, "sun_radius": 0.0, "defines": "#define LAMP_JITTER(size) 0.0"}):
+		var lit := await _history_red("light")
+		var sun := await _history_red("light", 1)
+		# Exercise all 16 bits without allocating 65,534 unused meshes.
+		var effect: Effect = _tracer._effect
+		RenderingServer.call_on_render_thread(func() -> void: effect._next_slot = 65535)
+		var mesh := _box_mesh(Vector3(0.6, 0.6, 0.1))
+		var material := _material(Color.WHITE)
+		var twin := _put(mesh, material, Vector3(1, 2, 1))
+		await _traced(48)
+		var blocker := _put(mesh, material, Vector3(1, 0, 1))
+		for change: String in ["arrival", "disable", "enable", "remove", "return", "recycle"]:
+			var blocks := change in ["arrival", "enable", "return"]
+			match change:
+				"disable": blocker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				"enable": blocker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+				"remove": blocker.free()
+				"return": blocker = _put(mesh, material, Vector3(1, 0, 1))
+				"recycle":
+					blocker.free()
+					twin.free()
+					_put(_box_mesh(Vector3.ONE), material, Vector3(1, 2, 1))
+			await _traced(6)
+			var red := await _history_red("light")
+			var green := await _history_red("light", 1)
+			var other := await _history_red("light", 3, 0.25)
+			_result("shared shadow after " + change, lit > 0.1 and absf(red - (0.0 if blocks else lit)) < lit * 0.2,
+				str([lit, red]))
+			_result("sun and unrelated history survive " + change,
+				sun > 0.1 and absf(green - sun) < 0.01 and other >= 20, str([sun, green, other]))
+			await _traced(52)
+			if change == "arrival":
+				var low := await _history_red("sun")
+				var high := await _history_red("sun", 1)
+				_result("the last slot preserves full sun visibility and eight frames", low == 2047 and high == -800, str([low, high]))
+	_tracer.stop()
+	_tracer.bounces = bounces
+	_sun.light_color = sun_colour
+	_sun.rotation = sun_turn
 
 func _check_lamp_history() -> void:
 	await _clear(0.0, Color.BLACK)

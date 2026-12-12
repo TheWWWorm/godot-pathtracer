@@ -153,7 +153,8 @@ func _blocker_changes() -> void:
 	root.add_child(world)
 	var tracer := Tracer.new()
 	tracer._root = world
-	tracer._configure({"layers": 4, "layer_size": 64})
+	tracer._configure({"layers": 4, "layer_size": 64, "objects": 65537})
+	_check(tracer._effect.object_capacity == 65536, "a 17th slot bit cannot overwrite instance data or alias slot zero")
 	tracer._scanned = true
 	var atlas := _atlas()
 	var a := _card(world, atlas)
@@ -162,9 +163,13 @@ func _blocker_changes() -> void:
 	b.material_override = a.material_override
 	b.position.x = 2.0
 	tracer._take(a)
-	tracer._take(b)
 	for i in Tracer.SETTLE + 1: tracer._snapshot()
 	var id: int = tracer._objects[a.get_instance_id()].surfaces[0][0]
+	tracer._contract.apply(null)
+	tracer._take(b)
+	_check(tracer._snapshot()[0] == [["stir", id]], "a new shared blocker invalidates its shadow on arrival")
+	_check(tracer._snapshot()[0].is_empty(), "a stationary arrival does not keep invalidating history")
+	for i in Tracer.SETTLE: tracer._snapshot()
 	tracer._on_node_removed(a)
 	a.free()
 	var packet := tracer._snapshot()
@@ -172,6 +177,20 @@ func _blocker_changes() -> void:
 	tracer._on_node_removed(b)
 	b.free()
 	_check(tracer._snapshot()[0] == [["free", id]], "the last blocker uses the existing free notification")
+	tracer._contract.undo()
+	# The render thread only sees motion directly when a moving instance
+	# keeps its place in the submitted list.
+	a = _card(world, atlas)
+	b = _card(world, atlas)
+	tracer._take(a)
+	tracer._take(b)
+	tracer._snapshot()
+	id = tracer._objects[b.get_instance_id()].surfaces[0][0]
+	a.hide()
+	b.position.y = 1.0
+	_check(tracer._snapshot()[0].has(["stir", id]), "a moving blocker survives a change in submission order")
+	b.position.y = 2.0
+	_check(tracer._snapshot()[0].is_empty(), "ordinary motion does not duplicate render-thread notifications")
 	# The UV shortcut cannot reclassify a ray mask or retire a lamp.
 	var card := _card(world, atlas)
 	var material := card.material_override as StandardMaterial3D
