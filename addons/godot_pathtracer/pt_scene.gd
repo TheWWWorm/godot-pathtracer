@@ -16,6 +16,7 @@ extends RefCounted
 ##   emission (linear Color), emission_energy, emission_texture
 ##   uv_scale, uv_offset (Vector2)      or world_uv (bool) with world_size, metres a repeat
 ##   normal_texture, finish_texture     normal map; green roughness, blue metallic
+##   normal_scale (default 1)           strength of the normal map
 ##   emission_multiply                  emission texture times colour, not plus
 ##   glass                              refractive index (1.5 glass, 1.33 water, 0 a
 ##                                      flat pane); tint is then the share of light
@@ -392,8 +393,10 @@ static func glow_reach(radiance: Color, area: float, least := 0.01) -> float:
 static func look_of(material: BaseMaterial3D) -> Dictionary:
 	if material == null: return {}
 	var finish: Array = material.get_meta("pt_tagged", [material.roughness, material.metallic, material.metallic_specular])
+	# Forward+ squares the specular control when converting it to dielectric F0.
+	var specular := float(finish[2])
 	var look := {"texture": material.albedo_texture, "tint": material.albedo_color.srgb_to_linear(),
-		"roughness": finish[0], "metallic": finish[1], "f0": 0.08 * float(finish[2]),
+		"roughness": finish[0], "metallic": finish[1], "f0": 0.16 * specular * specular,
 		"uv_scale": Vector2(material.uv1_scale.x, material.uv1_scale.y), "uv_offset": Vector2(material.uv1_offset.x, material.uv1_offset.y),
 		"cull_back": material.cull_mode == BaseMaterial3D.CULL_BACK}
 	if material.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR:
@@ -405,7 +408,9 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 			look["cutoff"] = 2.0 if opacity < threshold else threshold / opacity
 	if material.vertex_color_use_as_albedo: look["vertex_colours"] = 2 if material.vertex_color_is_srgb else 1
 	if not material.texture_repeat: look["flags"] = Effect.SURFACE_CLAMP_UV
-	if material.normal_enabled: look["normal_texture"] = material.normal_texture
+	if material.normal_enabled and material.normal_texture != null:
+		look["normal_texture"] = material.normal_texture
+		look["normal_scale"] = material.normal_scale
 	var finished := finish_texture(material)
 	if finished != null: look["finish_texture"] = finished
 	if Contract.is_glass(material):
@@ -426,7 +431,7 @@ static func look_of(material: BaseMaterial3D) -> Dictionary:
 		look["emission_texture"] = material.emission_texture
 	return look
 
-## [64-byte record, texture layers it holds].
+## [80-byte record, texture layers it holds].
 func _material(look: Dictionary, shade := Color.WHITE, before := []) -> Array:
 	var flags := int(look.get("flags", 0))
 	if look.get("emission_multiply", false): flags |= Effect.SURFACE_EMISSION_MULTIPLY
@@ -434,7 +439,10 @@ func _material(look: Dictionary, shade := Color.WHITE, before := []) -> Array:
 	var world_uv: bool = look.get("world_uv", false)
 	if world_uv: flags |= Effect.SURFACE_WORLD_UV
 	flags |= clampi(int(round(clampf(float(look.get("roughness", 0.85)), 0.02, 1.0) * 255.0)), 1, 255) << 24
-	flags |= clampi(int(round(float(look.get("f0", 0.04)) * 255.0)), 0, 255) << 12
+	var f0 := clampf(float(look.get("f0", 0.04)), 0.0, 1.0)
+	# Keep faint glints below 1/255 without changing raw game records.
+	if _effect.perceptual_f0: f0 = sqrt(f0)
+	flags |= roundi(f0 * 255.0) << 12
 	flags |= clampi(int(round(float(look.get("metallic", 0.0)) * 7.0)), 0, 7) << 21
 	var held := []
 	var texture: Texture2D = look.get("texture")
@@ -481,11 +489,16 @@ func _material(look: Dictionary, shade := Color.WHITE, before := []) -> Array:
 		cutoff = float(look.glass)
 		if cutoff <= 1.0: flags |= Effect.SURFACE_THIN
 	var more := PackedInt32Array([-1, -1, 0, 0])
+	var strength := float(look.get("normal_scale", 1.0))
 	for i in 2:
+		if i == 1 and (strength == 0.0 or not is_finite(strength)): continue
 		var map := _layer(look.get(["finish_texture", "normal_texture"][i]), false, before)
 		if map[0] < 0: continue
 		held.append(map[0])
 		more[i] = map[0]
+		if i == 1 and strength != 1.0:
+			# A plain layer number retains its original strength of one.
+			more[i] |= roundi((clampf(strength, -16.0, 16.0) - 1.0) * 1024.0) << 16
 	var words: Array = look.get("words", [])
 	for i in mini(words.size(), 2): more[2 + i] = words[i]
 	return [record(_sheet_codes.get(albedo[0], albedo[0]), _sheet_codes.get(emission_layer, emission_layer), flags, tint, cutoff, emission, energy, uv, more), held]

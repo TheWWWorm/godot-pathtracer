@@ -141,7 +141,7 @@ func _configure(setup: Dictionary) -> void:
 	_contract.keep_layers = int(setup.get("keep_layers", 0))
 	_sun_radius = clampf(float(setup.get("sun_radius", SUN_RADIUS)), 0.0, PI * 0.49)
 	_light_gain_meta = StringName(setup.get("light_gain_meta", ""))
-	var options := {"glows": glowing_lights}.merged(setup, true)
+	var options := {"glows": glowing_lights, "perceptual_f0": true}.merged(setup, true)
 	# look_of uses mesh UVs and _frame submits no rectangle lights. Leave
 	# these paths available to custom collectors and explicit overrides.
 	options["defines"] = String(options.get("defines", "")) + """

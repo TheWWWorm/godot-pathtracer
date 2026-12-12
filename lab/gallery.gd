@@ -29,6 +29,10 @@ func _process(_delta: float) -> void:
 
 func _run_features() -> void:
 	await _frames(10)
+	if "--material-finish" in OS.get_cmdline_user_args():
+		await _check_reflected_finish()
+		_finish()
+		return
 	if "--deform-shadow" in OS.get_cmdline_user_args():
 		await _check_deform_shadow()
 		await _check_cutout_shadow()
@@ -101,6 +105,7 @@ func _run_features() -> void:
 	await _check_glass_switch()
 	await _check_glass()
 	await _check_maps()
+	await _check_reflected_finish()
 	await _check_native()
 	await _check_soft_cards()
 	await _check_cutout_colour()
@@ -1679,6 +1684,47 @@ func _check_maps() -> void:
 			_result("uneven scale preserves mapped normals at x=%s y=%s" % [axis.x, axis.y], worst < 0.04, "worst %.2f of 255" % (worst * 255.0))
 	_sun.rotation_degrees = Vector3(-55, 30, 0)
 	_result("a normal map turns a surface to the light", lit[2] > lit[1] * 1.1 and lit[0] < lit[1] * 0.9, "%.3f left, %.3f flat, %.3f right" % lit)
+
+## A flat mirror facing the camera sees a mapped card behind the eye.
+## Red measures normal-incidence reflectance, green and blue the direction
+## of the normal on the card. They share the same Fresnel multiplier.
+func _check_reflected_finish() -> void:
+	await _clear(0.0, Color.BLACK)
+	_look(Vector3.ZERO, Vector3.FORWARD)
+	var panel := QuadMesh.new()
+	panel.size = Vector2(32, 32)
+	var bumps := Image.create_empty(8, 8, false, Image.FORMAT_RGBA8)
+	bumps.fill(Color(0.75, 0.5, 1.0))
+	var card := _material(Color.WHITE)
+	card.normal_enabled = true
+	card.normal_texture = ImageTexture.create_from_image(bumps)
+	_put(panel, card, Vector3(0, 0, 0.2), Vector3(0, 180, 0))
+	var mirror := _put(panel, _material(Color.WHITE, 0.02), Vector3(0, 0, -1))
+	if not await _trace(12, {"layer_size": 64, "hooks": """
+#define PT_HOOK_HIT
+void pt_hook_hit(inout PtHit h) {
+	h.emission = vec3(1.0, 0.5 - 0.5 * h.normal.x, -h.normal.z);
+	h.albedo = vec3(0.0);
+}
+"""}): return
+	for pair: Vector2 in [Vector2(0.5, 1.0), Vector2(0.25, 0.0), Vector2(0.8, 0.5),
+			Vector2(1.0, 1.25), Vector2(0.14, -0.5), Vector2(0.035, 1.0), Vector2(0.0, 0.0)]:
+		var finish := _material(Color.WHITE, 0.02)
+		finish.metallic_specular = pair.x
+		mirror.material_override = finish
+		card.normal_scale = pair.y
+		_tracer.refresh_materials()
+		_tracer.reset_history()
+		if not await _traced(12): return
+		var red := await _history_red()
+		var expected := 0.16 * pair.x * pair.x
+		_result("dielectric specular %.3f preserves the authored reflectance" % pair.x,
+			absf(red - expected) < maxf(0.00006, 0.004 * sqrt(expected) + 0.00001), str([red, expected]))
+		if expected < 0.001 or red < 0.00001: continue
+		var normal := Vector2(2.0 * await _history_red("specular", 1) / red - 1.0, await _history_red("specular", 2) / red)
+		var target := Vector2.DOWN.lerp(Vector2(0.5, sqrt(0.75)), pair.y).normalized()
+		_result("reflected normal respects strength %.2f" % pair.y, normal.distance_to(target) < 0.015, str([normal, target]))
+	_tracer.stop()
 
 ## A texture of fine stripes stays sharp in a mirror when it keeps its own size.
 func _check_native() -> void:

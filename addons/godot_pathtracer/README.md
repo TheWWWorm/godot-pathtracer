@@ -71,7 +71,8 @@ edit it while tracing is paused so the collector can distinguish the edit.
 | --- | --- |
 | Lights with `light_negative` enabled | Ignored by the tracer. Subtractive lighting is unsupported. Negative omni and spot lights leave their lamp slots available to other lights. |
 | Emission | Up to `glow_limit` eligible surfaces act as lamps. Samples inside alpha-scissor holes contribute no light. Reach is measured from the sampled point on the surface. Other surfaces still emit light when a ray hits them. |
-| Normal, roughness and metallic maps | The same, in what reflections show too |
+| Normal, roughness and metallic maps | Reflections use the authored normal strength, including zero and negative values. Materials share the same texture layer at different strengths. |
+| Metallic specular | The dielectric reflectance at normal incidence is `0.16 * metallic_specular²`, matching Godot 4.8 Forward+. |
 | A sky in the environment | What escaping rays and mirrors see |
 | The material meta `pt_glass` | Glass or water of that refractive index (1.5, 1.33); 0 is a flat pane. Its albedo colours what is behind it. Refraction switched on in a transparent material does the same |
 | The material meta `pt_native` | Its textures kept at their own size rather than resized to `layer_size`; the setup needs `sheets` |
@@ -106,6 +107,7 @@ The look is changed from outside, by the setup given to `Effect.new(setup)`:
 | `specular` | Defaults to `true`. Set to `false` for matte scenes or games that include highlights in their own lighting. This enables `PT_MATTE`, skips the reflection blur and saves 16 bytes per lighting cell. The `specular` image is unavailable and the `SHINE` and `HAZE` hooks cannot be used. |
 | `sheets`, `sheet_size` | Room for that many textures kept at their own size (sprite sheets) |
 | `nearest` | For pixel art, mirror and diffuse rays read the nearest base-level albedo texel. Hooks can still request coarser mip levels explicitly. |
+| `perceptual_f0` | Pack the square root of the reflectance in bits 12–19 for more precision on dark materials. On by default with `tracer.start` and off with `Effect.new`. The `f0` value in looks and shader hooks stays linear. |
 
 Vertex inputs, indices and UV buffers grow up to the configured budgets.
 Their allocated bytes are `20 * vertex_storage + 12 * corner_storage` using

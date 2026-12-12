@@ -106,7 +106,7 @@ const uint SLOT_USER_A = 256u;
 const uint SLOT_USER_B = 512u;
 const uint SLOT_USER_C = 2048u;
 const uint SLOT_STIRS = 1048576u;         // it moved or bent lately (pt_effect.gd sets it)
-// Bits 12-19: specular reflectance F0 (0..1); bits 21-23: metallic; bits 24-31: roughness.
+// Bits 12-19: F0 (sqrt(F0) with PT_PERCEPTUAL_F0); bits 21-23: metallic; bits 24-31: roughness.
 
 // Instance masks: geometry the raster also draws, stand-in shapes (proxies), then the viewer's own
 // proxies and geometry, which the viewer's own lights (a flashlight held inside the body) ignore.
@@ -1327,10 +1327,12 @@ vec3 mapped_normal(inout Payload hit, Slot look) {
 	vec3 t = normalize((ab * uc.y - ac * ub.y) / turn);
 	vec3 bt = normalize((ac * ub.x - ab * uc.x) / turn);
 	// The layers decode sRGB and a normal map is not: encode it back. Godot's have green up, against V.
-	vec3 m = undecoded(sample_layer(look.more.y, hit.uv, 1.0, look.geometry.z).rgb) * 2.0 - 1.0;
+	uint layer = look.more.y & 65535u;
+	float strength = 1.0 + float(int(look.more.y) >> 16) / 1024.0;
+	vec3 m = undecoded(sample_layer(layer, hit.uv, 1.0, look.geometry.z).rgb) * 2.0 - 1.0;
 	// Compressed normal maps hold no blue.
-	m.z = sqrt(max(1.0 - dot(m.xy, m.xy), 0.01));
-	vec3 mapped = normalize(hit.normal * m.z + t * m.x - bt * m.y);
+	m.z = sqrt(max(1.0 - dot(m.xy, m.xy), 0.0));
+	vec3 mapped = normalize(mix(hit.normal, hit.normal * m.z + t * m.x - bt * m.y, strength));
 	return dot(mapped, mapped) > 0.5 ? mapped : hit.normal;
 }
 
@@ -1818,6 +1820,9 @@ void main() {
 		surface.tag = (look.geometry.z & SLOT_GLASS) != 0u ? 2.0 : 1.0;
 		surface.roughness = float(look.geometry.z >> 24u) / 255.0;
 		surface.f0 = float((look.geometry.z >> 12u) & 255u) / 255.0;
+#ifdef PT_PERCEPTUAL_F0
+		surface.f0 *= surface.f0;
+#endif
 		surface.metal = float((look.geometry.z >> 21u) & 7u) / 7.0;
 		if (PT_FINISH_MAPS != 0 && look.more.x != NO_TEXTURE) {
 			// The layers decode sRGB and these are no colours: encode them back.
@@ -2717,6 +2722,7 @@ static func sources(setup: Dictionary) -> Dictionary:
 		int(many), int(plain), FEW_LAMPS, int(setup.get("sheets", 0)), int(bool(setup.get("glows", false))), int(bool(setup.get("motion", true))), maxi(int(setup.get("user_vec4", 0)), 1), int(setup.get("user_textures", 0)), maxi(int(setup.get("deform_vec4", 0)), 1), int(bool(setup.get("guides", false))), setup.get("defines", "")]
 	if mark_images(setup): defines += "#define PT_MARK_IMAGES\n"
 	if bool(setup.get("nearest", false)): defines += "#define PT_NEAREST_TEXELS\n"
+	if bool(setup.get("perceptual_f0", false)): defines += "#define PT_PERCEPTUAL_F0\n"
 	if bool(setup.get("specular", true)):
 		defines += "#define PT_SPECULAR_HISTORY 1\n"
 	else:

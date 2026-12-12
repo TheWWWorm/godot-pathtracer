@@ -247,6 +247,10 @@ func _run() -> void:
 		printerr("CHECK FAIL roughness and metallic texture packing")
 		quit(1)
 		return
+	if not _material_finish():
+		printerr("CHECK FAIL authored reflectance and normal map strength")
+		quit(1)
+		return
 	if not _reset_packets():
 		printerr("CHECK FAIL geometry reset retained the wrong frame")
 		quit(1)
@@ -737,6 +741,43 @@ func _finish_maps() -> bool:
 	material.roughness_texture = packed
 	material.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_GREEN
 	return Scene.finish_texture(material).get_image().get_data() == PackedByteArray([0, 12, 255, 0, 11, 255])
+
+func _material_finish() -> bool:
+	var tracer := Tracer.new()
+	tracer._configure({"layers": 1, "layer_size": 8})
+	var scene := tracer._scene
+	var effect := tracer._effect
+	tracer._effect = null
+	tracer.free()
+	var raw := Scene.new(Effect.new())
+	var contract := Tracer.Contract.new()
+	contract.apply(null)
+	var bumps := Image.create_empty(8, 8, false, Image.FORMAT_RGBA8)
+	bumps.fill(Color(0.75, 0.5, 1.0))
+	var map := ImageTexture.create_from_image(bumps)
+	var ok := true
+	for pair: Vector2 in [Vector2(0, -16), Vector2(0.035, -0.5), Vector2(0.25, 1), Vector2(0.5, 1.25), Vector2(0.8, 0.48), Vector2(1, 16)]:
+		var material := StandardMaterial3D.new()
+		material.metallic_specular = pair.x
+		material.normal_enabled = true
+		material.normal_texture = map
+		material.normal_scale = pair.y
+		var look := Scene.look_of(material)
+		var expected := 0.16 * pair.x * pair.x
+		contract.add_material(material)
+		ok = ok and look == Scene.look_of(material) and is_equal_approx(look.f0, expected)
+		var bytes: PackedByteArray = scene._material(look)[0]
+		var normal := bytes.decode_s32(68)
+		ok = ok and (normal & 65535) == 0 and absf(1.0 + (normal >> 16) / 1024.0 - pair.y) <= 0.0005
+		var stored := float((bytes.decode_u32(8) >> 12) & 255) / 255.0
+		ok = ok and absf(stored - sqrt(expected)) <= 0.5 / 255.0
+		# Raw game collectors still send linear reflectance in bits 12-19.
+		var direct: PackedByteArray = raw._material({"f0": expected})[0]
+		ok = ok and ((direct.decode_u32(8) >> 12) & 255) == roundi(expected * 255.0)
+	contract.undo()
+	ok = ok and scene.layer_count() == 1 and effect._take_uploads().size() == 1
+	var flat: PackedByteArray = scene._material({"normal_texture": map, "normal_scale": 0.0})[0]
+	return ok and flat.decode_s32(68) == -1
 
 func _budget_publication() -> bool:
 	var effect := Effect.new()

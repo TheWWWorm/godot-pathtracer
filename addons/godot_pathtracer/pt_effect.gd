@@ -128,6 +128,7 @@ var _vertex_capacity := 1 << 20
 var _corner_capacity := 2 << 20
 var _layer_mipmaps := 9
 var nearest_texels := false
+var perceptual_f0 := false   # PtScene packs sqrt(F0) for ordinary materials
 var _user_vec4 := 1
 var _user_textures := 0
 var _deform_vec4 := 0
@@ -300,6 +301,7 @@ func _init(setup := {}) -> void:
 	sheets = mini(int(setup.get("sheets", sheets)), 255)
 	_layer_mipmaps = 1 + int(floor(log(float(layer_size)) / log(2.0) + 0.001))
 	nearest_texels = bool(setup.get("nearest", false))
+	perceptual_f0 = bool(setup.get("perceptual_f0", false))
 	_user_vec4 = maxi(int(setup.get("user_vec4", 0)), 1)
 	_user_textures = int(setup.get("user_textures", 0))
 	if String(setup.get("deform", "")) != "": _deform_vec4 = maxi(int(setup.get("deform_vec4", 0)), 1)
