@@ -2133,8 +2133,12 @@ void main() {
 #if PT_SPECULAR_HISTORY
 	// Reflections move with the view (parallax), so their history is short; it is cut with the light's.
 	// What is seen through glass moves otherwise than the glass does.
-	bool steady = seen_through && length((before - uv) * vec2(size)) < 0.25;
-	float spec_limit = seen_through ? (steady ? SPEC_HISTORY : MIRROR_HISTORY) : (PT_MATTE == 0 && roughness < 0.1 ? MIRROR_HISTORY : (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY));
+	bool steady = !moving && length((before - uv) * vec2(size)) < 0.25;
+	// A still puddle can integrate as long as glass. Restore the short
+	// cap immediately on motion, before the angular rejection below.
+	float spec_limit = (seen_through || (reflects && roughness < 0.1))
+		? (steady ? SPEC_HISTORY : MIRROR_HISTORY)
+		: (streak > 0.0 ? STREAK_HISTORY : SPEC_HISTORY);
 	// Reprojection follows a point on the mirror, not what it reflects.
 	// Fade its history across one GGX lobe, with a small angular floor
 	// for sharp mirrors. A sideways orthographic pan keeps the same ray.
@@ -2384,6 +2388,48 @@ struct PtPixel {
 vec3 pt_hook_fog(vec3 c, float distance);
 vec3 pt_hook_composite(PtPixel p);
 
+// Limit isolated HDR impulses before spatial reconstruction. Keep the two
+// largest luminances from compatible taps. A second bright texel supports
+// a thin line or lamp; a lone hit is limited in proportion to its neighbours.
+// Work on the filtered copy only: the temporal integrator remains unbiased.
+#ifndef PT_SPEC_OUTLIERS
+#define PT_SPEC_OUTLIERS 1
+#endif
+struct ShineFilter {
+	vec3 sum;
+	float weight;
+	vec3 peak_rgb;
+	float peak;
+	float next_peak;
+};
+ShineFilter empty_shine() {
+	return ShineFilter(vec3(0.0), 0.0, vec3(0.0), 0.0, 0.0);
+}
+void add_shine(inout ShineFilter f, vec3 rgb, float w) {
+	f.sum += rgb * w;
+	f.weight += w;
+#if PT_SPEC_OUTLIERS
+	float l = dot(rgb, vec3(0.3, 0.6, 0.1));
+	if (w > 0.035) {
+		f.next_peak = max(f.next_peak, min(l, f.peak));
+		if (l > f.peak) {
+			f.peak = l;
+			f.peak_rgb = rgb * w;
+		}
+	}
+#endif
+}
+vec3 resolve_shine(ShineFilter f) {
+#if PT_SPEC_OUTLIERS
+	float limit = 2.5 * f.next_peak + 0.018;
+	if (f.peak > limit) {
+		// Insufficient support at a silhouette: leave the single sample alone.
+		f.sum -= f.peak_rgb * ((1.0 - limit / f.peak) * smoothstep(1.0, 2.2, f.weight));
+	}
+#endif
+	return f.weight > 0.0 ? max(f.sum, vec3(0.0)) / f.weight : vec3(0.0);
+}
+
 // The default reflection blur visits the same nine cells as the diffuse
 // upsampler. Share their guide reads and normal weights at reduced resolution.
 bool shared_blur() {
@@ -2393,7 +2439,7 @@ bool shared_blur() {
 // The lighting of a pixel whose cell lit another one: from the cells around
 // it, by how near they are and how like its surface theirs is.
 vec3 upsampled(ivec2 pixel, vec4 g, inout vec3 spec) {
-	float spec_total = 0.0;
+	ShineFilter shine = empty_shine();
 	int scale = pt_scale();
 	ivec2 size = pt_trace_size();
 	vec2 at = (vec2(pixel) + 0.5) / float(scale) - 0.5;
@@ -2413,8 +2459,7 @@ vec3 upsampled(ivec2 pixel, vec4 g, inout vec3 spec) {
 			float alignment = pow(max(cosine, 0.0), 16.0);
 			if (shared_blur() && (frame.info.w & 2u) == 0u) {
 				float sw = exp(-dot(away, away)) * (alignment * exp(-depth));
-				spec += imageLoad(specular, q).rgb * sw;
-				spec_total += sw;
+				add_shine(shine, imageLoad(specular, q).rgb, sw);
 			}
 			float unlike = depth + 4.0 * (1.0 - cosine);
 			float w = max(1.2 - away.x, 0.0) * max(1.2 - away.y, 0.0) * exp(-unlike) * alignment;
@@ -2423,7 +2468,7 @@ vec3 upsampled(ivec2 pixel, vec4 g, inout vec3 spec) {
 			if (unlike < best) { best = unlike; nearest = c; }
 		}
 	}
-	if (spec_total > 0.0) spec /= spec_total;
+	spec = resolve_shine(shine);
 	return total > 1e-3 ? sum / total : nearest;
 }
 
@@ -2450,7 +2495,7 @@ void main() {
 		// Reflections: a small edge-aware blur over their short history.
 #if PT_SPECULAR_HISTORY
 		if (scale == 1 || !shared_blur()) {
-			float spec_total = 0.0;
+			ShineFilter shine = empty_shine();
 			ivec2 cell = pixel / scale;
 			vec2 at = (vec2(pixel) + 0.5) / float(scale) - 0.5;
 			for (int y = -SPEC_BLUR_Y; y <= SPEC_BLUR_Y; y++) {
@@ -2460,13 +2505,15 @@ void main() {
 					vec4 gq = imageLoad(guide, q);
 					if (gq.w == 0.0 || !same_surface(pixel, q)) continue;
 					vec2 away = vec2(q) - at;
-					float w = scale == 1 ? (x == 0 && y == 0 ? 1.0 : 0.5) : exp(-dot(away, away));
+					// A tapered kernel avoids repeating an isolated glint as a box.
+					vec2 radius = max(vec2(SPEC_BLUR_X, SPEC_BLUR_Y), vec2(1.0));
+					vec2 z = away / sqrt(radius);
+					float w = exp(-dot(z, z) * (scale == 1 ? 0.72 : 1.0));
 					w *= pow(max(dot(gq.xyz, g.xyz), 0.0), 16.0) * exp(-abs(gq.w - g.w) / (0.01 * g.w + 0.02));
-					spec += imageLoad(specular, q).rgb * w;
-					spec_total += w;
+					add_shine(shine, imageLoad(specular, q).rgb, w);
 				}
 			}
-			if (spec_total > 0.0) spec /= spec_total;
+			spec = resolve_shine(shine);
 		}
 #endif
 		vec4 primary = imageLoad(primary_surface, pixel);

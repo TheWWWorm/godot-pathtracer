@@ -52,6 +52,7 @@ func _run_features() -> void:
 		return
 	if "--reflection-motion" in OS.get_cmdline_user_args():
 		await _check_reflection_motion()
+		await _check_specular_noise()
 		_finish()
 		return
 	if "--lamp-grid" in OS.get_cmdline_user_args():
@@ -430,6 +431,34 @@ vec3 pt_hook_sky(vec3 d, bool mirrored) {
 	await _traced(2)
 	var dark := await _history_red()
 	_result("orthographic turn drops stale mirror light", bright > 0.8 and dark < 0.02, str([bright, dark]))
+	_tracer.stop()
+
+## An isolated bright sample must not bloom into a patch. An equally
+## bright one-pixel-wide line has support along its length and must survive.
+func _check_specular_noise() -> void:
+	await _clear(0.0, Color.BLACK)
+	_put(_box_mesh(Vector3(40, 20, 0.1)), _material(Color.WHITE), Vector3(0, 0, -4))
+	_look(Vector3.ZERO, Vector3.FORWARD)
+	if not await _trace(12, {"hooks": """
+#define PT_HOOK_SHADE
+bool pt_hook_shade(PtSurface s, vec3 origin, uint mask, inout uint state, out vec3 light) {
+	light = vec3(0.0);
+	return true;
+}
+#define PT_HOOK_SHINE
+vec3 pt_hook_shine(PtSurface s, vec3 origin, uint mask, inout uint state) {
+	ivec2 d = PT_PIXEL - ivec2(frame.info.yz) / 2;
+	return vec3(d == ivec2(0) || d.x == 12 ? 8.0 : 0.0);
+}
+"""}): return
+	var image := await _shot("specular_support")
+	var at := image.get_size() / 2
+	var impulse := image.get_pixelv(at).r
+	var line := image.get_pixelv(at + Vector2i(12, 0)).r
+	var raw := await _history_red()
+	_result("isolated shine is limited in the composite", impulse < 0.12, str(impulse))
+	_result("a narrow coherent highlight survives", line > 0.8, str(line))
+	_result("specular history stays unclipped", absf(raw - 8.0) < 0.01, str(raw))
 	_tracer.stop()
 
 func _check_mirror_lamp() -> void:

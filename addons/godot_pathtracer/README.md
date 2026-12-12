@@ -173,6 +173,9 @@ Their parameters are described where the structs stand in `pt_shaders.gd`.
 | `STIR_HISTORY` | 3.0 | Frames of light kept where something that moves throws its shadow. More is smoother and trails longer |
 | `PT_STIRS` | 1 | Set to 0 to skip tracking shadows of moving objects, at the cost of longer shadow trails under lamps |
 | `PT_REUSE_FALLOFF` | 0 | Set to 1 to reuse the selected lamp's falloff during shading. Use this when the falloff hook has no side effects and returns the same value throughout each lamp search. |
+| `PT_SPEC_OUTLIERS` | 1 | Limit isolated bright specular samples in the composite. Set to 0 to keep single-pixel glints. Raw specular history and guides remain available to custom denoisers. |
+| `SPEC_HISTORY` | 12.0 | Maximum accumulated samples for glossy reflections and stationary mirrors |
+| `MIRROR_HISTORY` | 4.0 | Maximum accumulated samples for moving mirrors and glass, before angular rejection |
 | `FILTER_STRENGTH` | 3.0 | How hard noise is smoothed |
 | `PT_KEPT_LIGHT` | 1, or 0 with hooks `LIGHTING`, `SHADE` or `HIT` | 1: where a bounce or a reflection lands on something the last frame showed, it takes the light gathered there, for fewer rays. That light is what those hooks made of it, so try it where they add little of their own |
 | `PT_STOP_BLACK` | 0 | Set to 1 to keep emission and skip lighting when a secondary hit has zero remaining RGB weight. Useful when `HIT` converts unlit surfaces to pure emission. Skipped lamp hooks and random draws can affect custom hooks that rely on them. |
