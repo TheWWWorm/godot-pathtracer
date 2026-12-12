@@ -41,6 +41,14 @@ The first check measures the work to update 64 sprite masks. The second
 measures how quickly a shadow arrives and clears when a mesh bends or a
 sprite changes frames, hides, moves or leaves the scene.
 
+To check the arrival and departure of bright lights, run
+
+    godot --path . --fixed-fps 60 res://lab/gallery.tscn -- --features --flash-trail
+
+The gallery checks for lingering diffuse and specular light, including
+overlapping lamps. It also checks that a dim flash and a distant flash
+preserve the accumulated samples.
+
 To measure the reflected light from a dielectric at seven specular settings
 and check the direction of reflected normals at five normal-map strengths, run
 

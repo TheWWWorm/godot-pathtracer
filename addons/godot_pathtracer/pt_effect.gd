@@ -1750,6 +1750,8 @@ func _write_frame(scene: RenderSceneData, frame: Dictionary, size: Vector2i, mov
 		lights.append_array(glow_lights)
 		lights.append_array(turns)
 	light_count = mini(light_count, light_limit)
+	# Combined intensity need not reach zero when a lamp disappears.
+	if light_count != _light_count: flags |= 256
 	var light_bytes := lights.to_byte_array()
 	var recoloured := PackedByteArray()
 	if not lights.is_empty() and (light_bytes != _lights_sent or light_count != _light_count):
@@ -1960,7 +1962,7 @@ func _next_sample() -> void:
 	_put4(_frame_data, 208, Vector4(_previous_camera.x, _previous_camera.y, _previous_camera.z, 1.0))
 	_put4(_frame_data, SHADERS.FRAME_BYTES - 16 + _user_vec4 * 16, _previous_projection_origin)
 	_frame_data.encode_u32(272, _frame_data.decode_u32(272) + 1)
-	_frame_data.encode_u32(284, (_frame_data.decode_u32(284) & ~(1 | 16 | 128)) | 64)
+	_frame_data.encode_u32(284, (_frame_data.decode_u32(284) & ~(1 | 16 | 128 | 256)) | 64)
 	_rd.buffer_update(_frame_buffer, 0, _frame_data.size(), _frame_data)
 
 func _update_sky(image: Image) -> void:

@@ -75,6 +75,10 @@ func _run_features() -> void:
 		await _check_reflected_diffuse()
 		_finish()
 		return
+	if "--flash-trail" in OS.get_cmdline_user_args():
+		await _check_flash_trail()
+		_finish()
+		return
 	if "--lamp-grid" in OS.get_cmdline_user_args():
 		await _check_lamp_grid()
 		await _check_lamp_history()
@@ -105,6 +109,7 @@ func _run_features() -> void:
 	await _check_deform_shadow()
 	await _check_cutout_shadow()
 	await _check_shared_shadow()
+	await _check_flash_trail()
 	await _check_lamp_history()
 	await _check_lamp_colour()
 	await _check_lamp_grid()
@@ -1441,6 +1446,90 @@ func _check_shared_shadow() -> void:
 	_tracer.bounces = bounces
 	_sun.light_color = sun_colour
 	_sun.rotation = sun_turn
+
+# A flash on a glossy surface must clear both diffuse and specular history.
+func _check_flash_trail() -> void:
+	await _clear(0.0, Color.BLACK)
+	_put(_box_mesh(Vector3(12, 12, 0.1)), _material(Color.WHITE, 0.25), Vector3(0, 0, -0.05))
+	_look(Vector3(0, 0, 4), Vector3.ZERO)
+	var lamp := OmniLight3D.new()
+	lamp.light_color = Color.RED
+	lamp.light_size = 0.085
+	lamp.omni_range = 1.65
+	lamp.omni_attenuation = 2.0
+	_stage.add_child(lamp)
+	var sky = _tracer.sky
+	var bounces := _tracer.bounces
+	var history := _tracer.history
+	var scale := _tracer.resolution_scale
+	_tracer.bounces = 0
+	_tracer.sky = Color.BLACK
+	_tracer.history = 24
+	for mode in ["move", "extinguish", "secondary", "two lamps", "dim"]:
+		_tracer.resolution_scale = 2 if mode == "extinguish" else 1
+		lamp.position = Vector3(0, 0, 0.6)
+		var setup := {"defines": "#define LAMP_JITTER(size) 0.0"}
+		var backup: OmniLight3D
+		if mode in ["secondary", "two lamps"]:
+			backup = OmniLight3D.new()
+			backup.light_color = Color.GREEN
+			# Distinct positions let the colour tracker rematch the surviving
+			# lamp after compaction, with no incidental colour cut.
+			backup.position = Vector3(0.1, 0, 0.6)
+			backup.omni_range = 1.65
+			backup.light_energy = 0.18
+			backup.omni_attenuation = 1.0
+			_stage.add_child(backup)
+		if mode == "secondary":
+			setup.defines += "\n#define PT_SECONDARY_LAMP_HISTORY"
+			setup.hooks = """
+#define PT_HOOK_LAMP_HISTORY
+float pt_hook_lamp_history(vec4 extra, float level) { return extra.y > 1.5 ? level : -level; }
+"""
+		# 0.001 * red luminance / distance squared is below EFFECT_FLOOR * EFFECT_CHANGE.
+		var energy := 0.001 if mode == "dim" else 0.36
+		lamp.light_energy = energy
+		if not await _trace(30, setup):
+			if backup != null: backup.free()
+			break
+		var before := await _history_red("light")
+		var glint := await _history_red()
+		if mode == "move": lamp.position.x = 2.2
+		else: lamp.light_energy = 0.0
+		await _traced(4)
+		var residual := await _history_red("light")
+		var shine := await _history_red()
+		var control := await _history_red("light", 3, 0.12)
+		var later := await _history_red("light")
+		if mode == "dim":
+			var kept := await _history_red("light", 3)
+			_result("a very dim lamp going out preserves history", before > 0 and kept >= 20, str([before, kept]))
+		else:
+			_result("flash clears direct and specular light on " + mode, before > 0.1 and glint > 0.05
+				and residual < 0.001 and shine < 0.001 and later < 0.001, str([before, glint, residual, shine, later]))
+		_result("distant history survives " + mode, control >= 20, str(control))
+		await _traced(20)
+		lamp.position = Vector3(0, 0, 0.6)
+		lamp.light_energy = energy
+		await _traced(4)
+		var onset := await _history_red("light")
+		var highlight := await _history_red()
+		var kept := await _history_red("light", 3)
+		if mode == "dim":
+			_result("a very dim lamp appearing preserves history", kept >= 20, str(kept))
+		elif backup == null:
+			_result("a returning flash reaches its steady level on " + mode,
+				absf(onset - before) < before * 0.025 and absf(highlight - glint) < glint * 0.04, str([before, onset, glint, highlight]))
+		else:
+			# Two competing lamps vary per sample. Their temporal weight
+			# still counts only the samples after the new flash arrived.
+			_result("new primary flash starts a local history on " + mode, kept < 15, str(kept))
+		_tracer.stop()
+		if backup != null: backup.free()
+	_tracer.sky = sky
+	_tracer.bounces = bounces
+	_tracer.history = history
+	_tracer.resolution_scale = scale
 
 func _check_lamp_history() -> void:
 	await _clear(0.0, Color.BLACK)

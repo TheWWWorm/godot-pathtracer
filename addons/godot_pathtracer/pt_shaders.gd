@@ -32,7 +32,7 @@ layout(set = 0, binding = 0, std430) readonly buffer Frame {
 	vec4 sun_direction;     // towards the sun; w = tan of the sun's angular radius
 	vec4 sun_color;         // linear colour times energy; w = 1 while the sun shines
 	vec4 ambient;           // sky radiance (the raster's flat ambient, linear); w = residual share at the last bounce
-	uvec4 info;             // sample number, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug, 16 motion vectors, 32 something is cut away, 64 same view)
+	uvec4 info;             // sample number, width, height, flags (1 history reset, 2 light view, 4 match debug, 8 proxies in debug, 16 motion vectors, 32 something is cut away, 64 same view, 128 lamp colour, 256 lamp count changed)
 	uvec4 counts;           // lights, longest history, (unused), diffuse bounces
 	vec4 fog;               // linear fog colour times energy; w = density (0 = no fog)
 	vec4 tuning;            // x = sky strength, y = extra offset for fallback pixels, z = light-view gain, w = the sun's light_specular
@@ -2149,12 +2149,16 @@ void main() {
 	}
 	// A light moved on, flashed or went out (a muzzle flash, the flashlight).
 	float effect_before = sun_sum.b;
-#ifdef PT_SECONDARY_LAMP_HISTORY
-	// A bright secondary source left this pixel entirely. Even one
-	// retained sample can otherwise linger as the history grows again.
-	if (effect_before < -EFFECT_FLOOR && effect_now >= 0.0) history = 0.0;
-#endif
-	float effect_change = abs(effect_now - effect_before) / max(max(abs(effect_now), abs(effect_before)), EFFECT_FLOOR);
+	float effect_delta = abs(effect_now - effect_before);
+	float effect_peak = max(abs(effect_now), abs(effect_before));
+	float effect_change = effect_delta / max(effect_peak, EFFECT_FLOOR);
+	// At zero or a change of tracked group the signal switches immediately.
+	// No later comparison can detect a lingering sample. Compare before
+	// division since a reciprocal may round a unit ratio down.
+	// Where a second lamp stays on, require a large local jump as well as
+	// a changed lamp count. Distant pixels keep their full history.
+	bool lamp_jump = (frame.info.w & 256u) != 0u && effect_change > 2.0 * EFFECT_CHANGE;
+	if (effect_peak > EFFECT_FLOOR && (effect_delta >= effect_peak || lamp_jump)) history = 0.0;
 	if (pt_recoloured > EFFECT_CHANGE * max(effect_now, EFFECT_FLOOR)) history = 0.0;
 	if (history > 0.0 && effect_change > EFFECT_CHANGE) history = min(history, effect_change > 2.0 * EFFECT_CHANGE ? EFFECT_JUMP_HISTORY : EFFECT_CHANGE_HISTORY);
 	// Something that moves shadows this, or did: not only the sun's rays tell, and a lamp's own light stays the same.
